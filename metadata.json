@@ -1,0 +1,6 @@
+{
+  "name": "ClearMark 水印工坊",
+  "description": "即時文字浮水印素材製作工具，支援透明度、字體大小、角度與平鋪排版調整，預設匯出高畫質透明背景 PNG 素材。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
