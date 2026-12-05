@@ -12,6 +12,7 @@ import {
   hitTestCornerHandle,
   hitTestRotatedBox,
   moveLayerInStack,
+  parseNumericInput,
   resolveOutputDimensions,
   snapDragPosition,
   validateLayers,
@@ -111,4 +112,14 @@ test('resolveLayerFontString resolves uploaded custom font family when selected'
   );
   assert.match(resolved.fontFamily, /ClearMarkCustom_f1/);
   assert.match(resolved.fontString, /^600 42px/);
+});
+
+test('parseNumericInput parses, clamps, and handles decimal steps and invalid values', () => {
+  assert.equal(parseNumericInput('64', 12, 200), 64);
+  assert.equal(parseNumericInput('999', 12, 200), 200);
+  assert.equal(parseNumericInput('3', 12, 200), 12);
+  assert.equal(parseNumericInput('-45', -90, 90), -45);
+  assert.equal(parseNumericInput('2.7', 0, 8, 0.5), 2.5);
+  assert.equal(parseNumericInput('', 0, 100), null);
+  assert.equal(parseNumericInput('abc', 0, 100), null);
 });

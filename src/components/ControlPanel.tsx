@@ -1,4 +1,5 @@
-import { ChangeEvent, useRef, useState } from 'react';
+import { ChangeEvent, useEffect, useRef, useState } from 'react';
+import { EditableValue } from './EditableValue';
 import {
   ArrowDown,
   ArrowUp,
@@ -134,6 +135,16 @@ export function ControlPanel({
   const [newStyleName, setNewStyleName] = useState('');
   const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
   const [editingPresetName, setEditingPresetName] = useState('');
+  const [widthDraft, setWidthDraft] = useState(String(output.customWidth));
+  const [heightDraft, setHeightDraft] = useState(String(output.customHeight));
+
+  useEffect(() => {
+    setWidthDraft(String(output.customWidth));
+  }, [output.customWidth]);
+
+  useEffect(() => {
+    setHeightDraft(String(output.customHeight));
+  }, [output.customHeight]);
 
   const addLogoInputRef = useRef<HTMLInputElement | null>(null);
   const replaceLogoInputRef = useRef<HTMLInputElement | null>(null);
@@ -171,9 +182,13 @@ export function ControlPanel({
     e.target.value = '';
   };
 
-  const handleDimensionInput = (axis: 'width' | 'height', rawValue: string) => {
+  const commitDimensionValue = (axis: 'width' | 'height', rawValue: string) => {
     const num = Number(rawValue);
-    if (!Number.isFinite(num) || num <= 0) return;
+    if (!Number.isFinite(num) || num <= 0) {
+      setWidthDraft(String(output.customWidth));
+      setHeightDraft(String(output.customHeight));
+      return;
+    }
 
     if (output.lockAspectRatio) {
       const dims = computeAspectLockedDimension(
@@ -192,6 +207,15 @@ export function ControlPanel({
     } else {
       onUpdateOutput({ canvasPreset: 'custom', customHeight: clampDimension(num) });
     }
+  };
+
+  const handleDimensionInput = (axis: 'width' | 'height', rawValue: string) => {
+    if (axis === 'width') setWidthDraft(rawValue);
+    else setHeightDraft(rawValue);
+
+    const num = Number(rawValue);
+    if (!Number.isFinite(num) || num < 64) return;
+    commitDimensionValue(axis, rawValue);
   };
 
   const handleSavePresetSubmit = () => {
@@ -519,12 +543,21 @@ export function ControlPanel({
                         >
                           字體大小
                         </label>
-                        <span
-                          data-testid="fontsize-value"
-                          className="text-sm font-semibold text-slate-800 font-mono-tabular"
-                        >
-                          {selectedLayer.fontSize} px
-                        </span>
+                        <EditableValue
+                          value={selectedLayer.fontSize}
+                          min={12}
+                          max={200}
+                          step={1}
+                          unit=" px"
+                          ariaLabel="字體大小"
+                          disabled={selectedLayer.locked}
+                          testId="fontsize-value"
+                          onCommit={(val) =>
+                            onUpdateLayer(selectedLayer.id, {
+                              fontSize: clampFontSize(val),
+                            })
+                          }
+                        />
                       </div>
                       <input
                         id="fontsize-slider"
@@ -706,9 +739,23 @@ export function ControlPanel({
                       <label htmlFor="logo-size-slider" className="text-sm font-semibold text-slate-900">
                         Logo 寬度（等比例）
                       </label>
-                      <span className="text-xs font-semibold text-slate-700 font-mono-tabular">
-                        {selectedLayer.size} × {computeImageLayerDimensions(selectedLayer).height} px
-                      </span>
+                      <EditableValue
+                        value={selectedLayer.size}
+                        min={24}
+                        max={1200}
+                        step={1}
+                        unit=" px"
+                        displayText={`${selectedLayer.size} × ${computeImageLayerDimensions(selectedLayer).height} px`}
+                        ariaLabel="Logo 寬度"
+                        disabled={selectedLayer.locked}
+                        testId="logosize-value"
+                        className="text-xs font-semibold text-slate-700 font-mono-tabular"
+                        onCommit={(val) =>
+                          onUpdateLayer(selectedLayer.id, {
+                            size: clampLogoSize(val),
+                          })
+                        }
+                      />
                     </div>
                     <input
                       id="logo-size-slider"
@@ -751,9 +798,21 @@ export function ControlPanel({
                       <label htmlFor="qr-size-slider" className="text-sm font-semibold text-slate-900">
                         QR 尺寸
                       </label>
-                      <span className="text-sm font-semibold text-slate-800 font-mono-tabular">
-                        {selectedLayer.size} px
-                      </span>
+                      <EditableValue
+                        value={selectedLayer.size}
+                        min={40}
+                        max={800}
+                        step={1}
+                        unit=" px"
+                        ariaLabel="QR 尺寸"
+                        disabled={selectedLayer.locked}
+                        testId="qrsize-value"
+                        onCommit={(val) =>
+                          onUpdateLayer(selectedLayer.id, {
+                            size: clampQrSize(val),
+                          })
+                        }
+                      />
                     </div>
                     <input
                       id="qr-size-slider"
@@ -813,12 +872,21 @@ export function ControlPanel({
                     <label htmlFor="opacity-slider" className="text-sm font-semibold text-slate-900">
                       透明度
                     </label>
-                    <span
-                      data-testid="opacity-value"
-                      className="text-sm font-semibold text-slate-800 font-mono-tabular"
-                    >
-                      {opacityPercent}%
-                    </span>
+                    <EditableValue
+                      value={opacityPercent}
+                      min={5}
+                      max={100}
+                      step={1}
+                      unit="%"
+                      ariaLabel="透明度"
+                      disabled={selectedLayer.locked}
+                      testId="opacity-value"
+                      onCommit={(val) =>
+                        onUpdateLayer(selectedLayer.id, {
+                          opacity: clampOpacity(val / 100),
+                        })
+                      }
+                    />
                   </div>
                   <input
                     id="opacity-slider"
@@ -922,18 +990,76 @@ export function ControlPanel({
                       </div>
                     </div>
 
+                    {selectedLayer.isFreePosition && (
+                      <div className="flex items-center justify-between gap-3 pt-0.5 text-xs text-slate-600">
+                        <span className="font-semibold text-slate-700">自由座標</span>
+                        <div className="inline-flex items-center gap-3">
+                          <span className="inline-flex items-center gap-1">
+                            <span className="text-slate-400">X</span>
+                            <EditableValue
+                              value={Math.round(selectedLayer.xNorm * 100)}
+                              min={2}
+                              max={98}
+                              step={1}
+                              unit="%"
+                              ariaLabel="自由座標 X 百分比"
+                              disabled={selectedLayer.locked}
+                              testId="free-x-value"
+                              className="text-xs font-semibold text-slate-700 font-mono-tabular"
+                              onCommit={(val) =>
+                                onUpdateLayer(selectedLayer.id, {
+                                  isFreePosition: true,
+                                  xNorm: Number((val / 100).toFixed(4)),
+                                })
+                              }
+                            />
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <span className="text-slate-400">Y</span>
+                            <EditableValue
+                              value={Math.round(selectedLayer.yNorm * 100)}
+                              min={2}
+                              max={98}
+                              step={1}
+                              unit="%"
+                              ariaLabel="自由座標 Y 百分比"
+                              disabled={selectedLayer.locked}
+                              testId="free-y-value"
+                              className="text-xs font-semibold text-slate-700 font-mono-tabular"
+                              onCommit={(val) =>
+                                onUpdateLayer(selectedLayer.id, {
+                                  isFreePosition: true,
+                                  yNorm: Number((val / 100).toFixed(4)),
+                                })
+                              }
+                            />
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
                     {!selectedLayer.isFreePosition && selectedLayer.position !== 'center' && (
                       <div className="space-y-1.5 pt-0.5">
                         <div className="flex items-center justify-between">
                           <label htmlFor="margin-slider" className="text-xs font-semibold text-slate-700">
                             安全邊距
                           </label>
-                          <span
-                            data-testid="margin-value"
+                          <EditableValue
+                            value={selectedLayer.margin}
+                            min={0}
+                            max={200}
+                            step={1}
+                            unit=" px"
+                            ariaLabel="安全邊距"
+                            disabled={selectedLayer.locked}
+                            testId="margin-value"
                             className="text-xs font-semibold text-slate-700 font-mono-tabular"
-                          >
-                            {selectedLayer.margin} px
-                          </span>
+                            onCommit={(val) =>
+                              onUpdateLayer(selectedLayer.id, {
+                                margin: clampMargin(val),
+                              })
+                            }
+                          />
                         </div>
                         <input
                           id="margin-slider"
@@ -958,9 +1084,21 @@ export function ControlPanel({
                       <label htmlFor="spacing-slider" className="text-sm font-semibold text-slate-900">
                         平鋪間距
                       </label>
-                      <span className="text-sm font-semibold text-slate-800 font-mono-tabular">
-                        {selectedLayer.spacing} px
-                      </span>
+                      <EditableValue
+                        value={selectedLayer.spacing}
+                        min={32}
+                        max={320}
+                        step={1}
+                        unit=" px"
+                        ariaLabel="平鋪間距"
+                        disabled={selectedLayer.locked}
+                        testId="spacing-value"
+                        onCommit={(val) =>
+                          onUpdateLayer(selectedLayer.id, {
+                            spacing: clampSpacing(val),
+                          })
+                        }
+                      />
                     </div>
                     <input
                       id="spacing-slider"
@@ -994,12 +1132,21 @@ export function ControlPanel({
                           歸零
                         </button>
                       )}
-                      <span
-                        data-testid="angle-value"
-                        className="text-sm font-semibold text-slate-800 font-mono-tabular"
-                      >
-                        {selectedLayer.angle}°
-                      </span>
+                      <EditableValue
+                        value={selectedLayer.angle}
+                        min={-90}
+                        max={90}
+                        step={1}
+                        unit="°"
+                        ariaLabel="旋轉角度"
+                        disabled={selectedLayer.locked}
+                        testId="angle-value"
+                        onCommit={(val) =>
+                          onUpdateLayer(selectedLayer.id, {
+                            angle: clampAngle(val),
+                          })
+                        }
+                      />
                     </div>
                   </div>
                   <input
@@ -1045,9 +1192,22 @@ export function ControlPanel({
                             >
                               字距微調
                             </label>
-                            <span className="text-xs font-semibold text-slate-700 font-mono-tabular">
-                              {selectedLayer.letterSpacing} px
-                            </span>
+                            <EditableValue
+                              value={selectedLayer.letterSpacing}
+                              min={-2}
+                              max={24}
+                              step={1}
+                              unit=" px"
+                              ariaLabel="字距微調"
+                              disabled={selectedLayer.locked}
+                              testId="letter-spacing-value"
+                              className="text-xs font-semibold text-slate-700 font-mono-tabular"
+                              onCommit={(val) =>
+                                onUpdateLayer(selectedLayer.id, {
+                                  letterSpacing: clampLetterSpacing(val),
+                                })
+                              }
+                            />
                           </div>
                           <input
                             id="letter-spacing-slider"
@@ -1073,9 +1233,22 @@ export function ControlPanel({
                             >
                               文字外框描邊
                             </label>
-                            <span className="text-xs font-semibold text-slate-700 font-mono-tabular">
-                              {selectedLayer.strokeWidth} px
-                            </span>
+                            <EditableValue
+                              value={selectedLayer.strokeWidth}
+                              min={0}
+                              max={8}
+                              step={0.5}
+                              unit=" px"
+                              ariaLabel="文字外框描邊"
+                              disabled={selectedLayer.locked}
+                              testId="stroke-width-value"
+                              className="text-xs font-semibold text-slate-700 font-mono-tabular"
+                              onCommit={(val) =>
+                                onUpdateLayer(selectedLayer.id, {
+                                  strokeWidth: clampStrokeWidth(val),
+                                })
+                              }
+                            />
                           </div>
                           <input
                             id="stroke-width-slider"
@@ -1235,11 +1408,14 @@ export function ControlPanel({
                   </label>
                   <input
                     id="output-width-input"
-                    type="number"
-                    min={64}
-                    max={4096}
-                    value={output.customWidth}
+                    type="text"
+                    inputMode="numeric"
+                    value={widthDraft}
                     onChange={(e) => handleDimensionInput('width', e.target.value)}
+                    onBlur={() => commitDimensionValue('width', widthDraft)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') commitDimensionValue('width', widthDraft);
+                    }}
                     className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-mono-tabular text-slate-900 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand-ring"
                   />
                 </div>
@@ -1249,11 +1425,14 @@ export function ControlPanel({
                   </label>
                   <input
                     id="output-height-input"
-                    type="number"
-                    min={64}
-                    max={4096}
-                    value={output.customHeight}
+                    type="text"
+                    inputMode="numeric"
+                    value={heightDraft}
                     onChange={(e) => handleDimensionInput('height', e.target.value)}
+                    onBlur={() => commitDimensionValue('height', heightDraft)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') commitDimensionValue('height', heightDraft);
+                    }}
                     className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-mono-tabular text-slate-900 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand-ring"
                   />
                 </div>
@@ -1299,11 +1478,24 @@ export function ControlPanel({
                   <label htmlFor="quality-slider" className="text-sm font-semibold text-slate-900">
                     壓縮品質
                   </label>
-                  <span className="text-sm font-semibold text-slate-800 font-mono-tabular">
-                    {output.format === 'png'
-                      ? '無損 PNG'
-                      : `${Math.round(output.quality * 100)}%`}
-                  </span>
+                  <EditableValue
+                    value={Math.round(output.quality * 100)}
+                    min={10}
+                    max={100}
+                    step={1}
+                    unit="%"
+                    displayText={
+                      output.format === 'png'
+                        ? '無損 PNG'
+                        : `${Math.round(output.quality * 100)}%`
+                    }
+                    ariaLabel="壓縮品質"
+                    disabled={output.format === 'png'}
+                    testId="quality-value"
+                    onCommit={(val) =>
+                      onUpdateOutput({ quality: clampQuality(val / 100) })
+                    }
+                  />
                 </div>
                 <input
                   id="quality-slider"

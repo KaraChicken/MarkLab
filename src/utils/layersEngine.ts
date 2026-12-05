@@ -411,6 +411,26 @@ export function formatBytes(bytes: number): string {
   return `${(kb / 1024).toFixed(2)} MB`;
 }
 
+export function parseNumericInput(
+  raw: string,
+  min: number,
+  max: number,
+  step = 1
+): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return null;
+
+  const clamped = Math.min(max, Math.max(min, parsed));
+  if (step > 0 && step < 1) {
+    const decimals = String(step).split('.')[1]?.length ?? 1;
+    const snapped = Math.round(clamped / step) * step;
+    return Number(Math.min(max, Math.max(min, snapped)).toFixed(decimals));
+  }
+  return Math.round(clamped);
+}
+
 export function sanitizeLayerPatch(
   layer: WatermarkLayer,
   patch: Record<string, unknown>

@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { EditableValue } from './EditableValue';
 import {
   ArrowLeft,
   ArrowRight,
@@ -761,7 +762,20 @@ export function PreviewStage({
               <span className="hidden sm:inline">直接拖曳畫布圖層移動，或拖曳角落控制點縮放</span>
             )}
             {effectiveComparison === 'slider' && (
-              <span className="font-mono-tabular">對比分割：{splitPercent}%</span>
+              <span className="inline-flex items-center gap-1 font-mono-tabular">
+                <span>對比分割：</span>
+                <EditableValue
+                  value={splitPercent}
+                  min={2}
+                  max={98}
+                  step={1}
+                  unit="%"
+                  ariaLabel="對比分割百分比"
+                  testId="comparison-split-value"
+                  className="text-xs font-semibold text-slate-700 font-mono-tabular"
+                  onCommit={(val) => setSplitPercent(val)}
+                />
+              </span>
             )}
             {photos.length > 1 && (
               <div className="inline-flex items-center gap-1 bg-white border border-slate-200 rounded-md px-1.5 py-0.5 text-slate-700">
