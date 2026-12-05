@@ -1,9 +1,16 @@
-import { Download } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, ChevronDown, Download } from 'lucide-react';
 import { ExportFormat } from '../utils/watermarkEngine';
 
 export interface PresetOption {
   id: string;
   label: string;
+}
+
+interface FormatOption {
+  value: ExportFormat;
+  label: string;
+  description: string;
 }
 
 interface TopBarProps {
@@ -12,6 +19,7 @@ interface TopBarProps {
   format: ExportFormat;
   canExport: boolean;
   isExporting: boolean;
+  onSelectFormatAndExport: (format: ExportFormat) => void;
   onExport: () => void;
 }
 
@@ -21,15 +29,50 @@ const PRESETS: PresetOption[] = [
   { id: 'minimal-corner', label: '極簡橫標' },
 ];
 
+const FORMAT_OPTIONS: FormatOption[] = [
+  { value: 'png', label: 'PNG', description: '預設 · 支援透明背景' },
+  { value: 'webp', label: 'WEBP', description: '輕量 · 支援透明背景' },
+  { value: 'jpg', label: 'JPG', description: '純白底 · 無透明通道' },
+];
+
 export function TopBar({
   activePresetId,
   onApplyPreset,
   format,
   canExport,
   isExporting,
+  onSelectFormatAndExport,
   onExport,
 }: TopBarProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
   const formatUpper = format.toUpperCase();
+
+  useEffect(() => {
+    if (!menuOpen) return;
+
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        menuContainerRef.current &&
+        !menuContainerRef.current.contains(event.target as Node)
+      ) {
+        setMenuOpen(false);
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMenuOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [menuOpen]);
 
   return (
     <header className="sticky top-0 z-30 h-14 shrink-0 bg-white/95 backdrop-blur-xs border-b border-slate-200 px-3 sm:px-6 flex items-center justify-between gap-3 lg:gap-8">
@@ -49,9 +92,9 @@ export function TopBar({
               key={preset.id}
               type="button"
               onClick={() => onApplyPreset(preset.id)}
-              className={`text-sm font-medium whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600 cursor-pointer ${
+              className={`text-sm font-medium whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-brand cursor-pointer ${
                 isActive
-                  ? 'text-blue-600 border-blue-600'
+                  ? 'text-brand-hover border-brand'
                   : 'text-slate-600 border-transparent hover:text-slate-900 hover:border-slate-300'
               }`}
             >
@@ -61,16 +104,79 @@ export function TopBar({
         })}
       </nav>
 
-      <div className="flex items-center shrink-0">
-        <button
-          type="button"
-          onClick={onExport}
-          disabled={!canExport || isExporting}
-          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 active:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-        >
-          <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>{isExporting ? '匯出中...' : `下載 ${formatUpper} 素材`}</span>
-        </button>
+      <div ref={menuContainerRef} className="relative flex items-center shrink-0">
+        <div className="inline-flex items-stretch rounded-lg shadow-xs overflow-hidden">
+          <button
+            type="button"
+            onClick={onExport}
+            disabled={!canExport || isExporting}
+            className="inline-flex items-center gap-1.5 sm:gap-2 pl-3 pr-2.5 sm:pl-4 sm:pr-3 py-2 text-sm font-semibold text-white bg-brand hover:bg-brand-hover active:bg-brand-active disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+          >
+            <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>{isExporting ? '匯出中...' : `下載 ${formatUpper} 素材`}</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label="選擇輸出格式"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            disabled={isExporting}
+            onClick={() => setMenuOpen((prev) => !prev)}
+            className={`inline-flex items-center justify-center px-2 sm:px-2.5 border-l transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
+              !canExport || isExporting
+                ? 'bg-slate-300 text-slate-600 border-slate-400/50 hover:bg-slate-300/90'
+                : 'bg-brand text-white border-white/25 hover:bg-brand-hover active:bg-brand-active'
+            }`}
+          >
+            <ChevronDown
+              className={`w-4 h-4 transition-transform duration-150 ${menuOpen ? 'rotate-180' : ''}`}
+              aria-hidden="true"
+            />
+          </button>
+        </div>
+
+        {menuOpen && (
+          <div
+            role="menu"
+            aria-label="輸出格式選單"
+            className="absolute right-0 top-full mt-2 w-60 bg-white rounded-xl border border-slate-200 shadow-lg py-1.5 z-50"
+          >
+            <div className="px-3 py-1.5 text-xs font-semibold text-slate-500 border-b border-slate-100">
+              {canExport ? '輸出格式（點擊立即下載）' : '選擇輸出格式'}
+            </div>
+            <div className="py-1">
+              {FORMAT_OPTIONS.map((opt) => {
+                const selected = format === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onSelectFormatAndExport(opt.value);
+                    }}
+                    className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                      selected
+                        ? 'bg-brand-soft text-brand-strong'
+                        : 'text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold leading-tight">{opt.label}</div>
+                      <div className="text-xs text-slate-500 mt-0.5">{opt.description}</div>
+                    </div>
+                    {selected && (
+                      <Check className="w-4 h-4 text-brand shrink-0" aria-hidden="true" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
     </header>
   );

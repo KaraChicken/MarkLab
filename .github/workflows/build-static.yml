@@ -1,4 +1,4 @@
-name: Build React static files
+name: Build and deploy static files to dist branch
 
 on:
   push:
@@ -10,11 +10,11 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-static-main
+  group: build-static-dist
   cancel-in-progress: true
 
 jobs:
-  build:
+  build-and-deploy-dist:
     runs-on: ubuntu-latest
 
     steps:
@@ -33,20 +33,51 @@ jobs:
       - name: Install dependencies
         run: npm install --no-package-lock
 
-      - name: Build React app
+      - name: Build static files
         run: npm run build
 
-      - name: Commit dist to main
+      - name: Verify compiled static output
         run: |
+          if [ ! -f dist/index.html ]; then
+            echo "Error: dist/index.html was not generated." >&2
+            exit 1
+          fi
+
+      - name: Publish only compiled static files to dist branch
+        run: |
+          DIST_TMP="$(mktemp -d)"
+          cp -a dist/. "$DIST_TMP/"
+
+          if git ls-remote --exit-code --heads origin dist >/dev/null 2>&1; then
+            git fetch origin dist:dist
+            git checkout -f dist
+            git rm -rf --ignore-unmatch .
+            git clean -fdx
+          else
+            git checkout --orphan dist
+            git rm -rf --ignore-unmatch .
+            git clean -fdx
+          fi
+
+          cp -a "$DIST_TMP"/. .
+          rm -rf "$DIST_TMP"
+
+          # Guardrail: ensure no source or config files exist on the dist branch
+          for forbidden in package.json package-lock.json tsconfig.json vite.config.ts .github node_modules src/App.tsx src/main.tsx; do
+            if [ -e "$forbidden" ]; then
+              echo "Error: forbidden non-static path '$forbidden' found on dist branch." >&2
+              exit 1
+            fi
+          done
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add -f dist/
+          git add -A
 
           if git diff --cached --quiet; then
-            echo "dist/ has no changes; skip commit."
+            echo "dist branch has no changes; skip commit."
             exit 0
           fi
 
-          git commit -m "chore: build static files [skip ci]"
-          git push origin HEAD:main
+          git commit -m "chore: deploy compiled static files (${GITHUB_SHA::7}) [skip ci]"
+          git push origin dist
