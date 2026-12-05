@@ -6,6 +6,8 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    // Generate portable asset URLs so dist can be hosted from any directory.
+    base: './',
     plugins: [
       react(),
       tailwindcss(),
