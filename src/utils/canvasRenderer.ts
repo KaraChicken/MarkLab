@@ -1,7 +1,21 @@
 import JSZip from 'jszip';
+import QRCode from 'qrcode';
 import {
-  WatermarkConfig,
-  buildCompositeFilename,
+  BatchItemStatus,
+  CustomFontRecord,
+  ImageWatermarkLayer,
+  LayerHitBox,
+  OutputSettings,
+  QrWatermarkLayer,
+  TextWatermarkLayer,
+  WatermarkLayer,
+  computeImageLayerDimensions,
+  getRotatedBoxCorners,
+  isLayerContentValid,
+  resolveOutputDimensions,
+} from './layersEngine';
+import { resolveLayerFontString, restoreCustomFonts } from './fontLoader';
+import {
   computeAnchorCenter,
   computeOverlayScaleFactor,
   computeRotatedBox,
@@ -9,28 +23,13 @@ import {
   getMimeType,
   hexToRgba,
   resolveCanvasDimensions,
-  resolveWatermarkFont,
   supportsTransparency,
-  validateWatermarkConfig,
 } from './watermarkEngine';
-
-export async function ensureWatermarkFontLoaded(
-  config: Pick<WatermarkConfig, 'fontStyle' | 'fontWeight' | 'fontSize' | 'text'>
-): Promise<void> {
-  if (typeof document === 'undefined' || !document.fonts?.load) return;
-  const { fontString } = resolveWatermarkFont(config, Math.max(16, config.fontSize));
-  const sampleText = `${config.text?.trim() || ''} ClearMark © 授權`;
-  try {
-    await document.fonts.load(fontString, sampleText);
-    await document.fonts.ready;
-  } catch {
-    // Fallback silently to system fonts if a remote web font fails to load
-  }
-}
 
 export interface RenderResult {
   width: number;
   height: number;
+  hitBoxes: LayerHitBox[];
 }
 
 export interface UploadedPhoto {
@@ -39,6 +38,86 @@ export interface UploadedPhoto {
   url: string;
   width: number;
   height: number;
+  status?: BatchItemStatus;
+  error?: string;
+}
+
+export interface PreviewOverlayOptions {
+  selectedLayerId?: string | null;
+  lockedLayerIds?: Set<string>;
+  snapGuides?: { x: boolean; y: boolean };
+  showSelectionOverlay?: boolean;
+}
+
+const imageElementCache = new Map<string, HTMLImageElement>();
+
+export function loadImageElement(src: string): Promise<HTMLImageElement> {
+  const cached = imageElementCache.get(src);
+  if (cached && cached.complete && cached.naturalWidth > 0) {
+    return Promise.resolve(cached);
+  }
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      imageElementCache.set(src, img);
+      resolve(img);
+    };
+    img.onerror = () => reject(new Error('無法載入圖片'));
+    img.src = src;
+  });
+}
+
+export async function preloadLayerAssets(
+  layers: WatermarkLayer[]
+): Promise<Map<string, HTMLImageElement>> {
+  const result = new Map<string, HTMLImageElement>();
+  const imageUrls = layers
+    .filter((l): l is ImageWatermarkLayer => l.type === 'image' && Boolean(l.imageDataUrl))
+    .map((l) => l.imageDataUrl);
+
+  await Promise.all(
+    imageUrls.map(async (url) => {
+      try {
+        const el = await loadImageElement(url);
+        result.set(url, el);
+      } catch {
+        // Ignore individual broken layer image
+      }
+    })
+  );
+
+  return result;
+}
+
+export async function ensureAllLayerFontsLoaded(
+  layers: WatermarkLayer[],
+  customFonts: CustomFontRecord[] = []
+): Promise<void> {
+  if (typeof document === 'undefined' || !document.fonts?.load) return;
+  await restoreCustomFonts(customFonts);
+
+  const textLayers = layers.filter((l): l is TextWatermarkLayer => l.type === 'text');
+  await Promise.all(
+    textLayers.map(async (layer) => {
+      const { fontString } = resolveLayerFontString(
+        layer,
+        Math.max(16, layer.fontSize),
+        customFonts
+      );
+      const sampleText = `${layer.text?.trim() || ''} ClearMark © 授權`;
+      try {
+        await document.fonts.load(fontString, sampleText);
+      } catch {
+        // Fallback gracefully to system fonts
+      }
+    })
+  );
+
+  try {
+    await document.fonts.ready;
+  } catch {
+    // Ignore
+  }
 }
 
 function measureLineWidth(
@@ -157,7 +236,6 @@ function drawTextLines(
 
     if (hasStroke) {
       drawLineText(ctx, lines[i], x, lineY, letterSpacing, 'stroke');
-      // Avoid double-casting shadow on fill when stroke already cast it
       if (hasShadow) {
         ctx.shadowColor = 'transparent';
         ctx.shadowBlur = 0;
@@ -169,72 +247,159 @@ function drawTextLines(
   }
 }
 
-function drawWatermarkLayer(
+function drawQrCodeCentered(
+  ctx: CanvasRenderingContext2D,
+  layer: QrWatermarkLayer,
+  centerX: number,
+  centerY: number,
+  sizePx: number
+) {
+  const safeContent = layer.content.trim() || 'https://clearmark.app';
+  let qr;
+  try {
+    qr = QRCode.create(safeContent, { errorCorrectionLevel: 'M' });
+  } catch {
+    return;
+  }
+
+  const moduleCount = qr.modules.size;
+  const quiet = Math.max(0, Math.min(4, Math.round(layer.quietZone)));
+  const totalModules = moduleCount + quiet * 2;
+  const moduleSize = sizePx / totalModules;
+  const halfSize = sizePx / 2;
+  const originX = centerX - halfSize;
+  const originY = centerY - halfSize;
+
+  ctx.save();
+  ctx.globalAlpha = layer.opacity;
+
+  if (layer.backgroundColor && layer.backgroundColor !== 'transparent') {
+    ctx.fillStyle = layer.backgroundColor;
+    ctx.fillRect(originX, originY, sizePx, sizePx);
+  }
+
+  ctx.fillStyle = layer.foregroundColor || '#0F172A';
+  for (let row = 0; row < moduleCount; row += 1) {
+    for (let col = 0; col < moduleCount; col += 1) {
+      if (qr.modules.get(row, col)) {
+        const px = originX + (col + quiet) * moduleSize;
+        const py = originY + (row + quiet) * moduleSize;
+        // Slight +0.35px overlap avoids hairline anti-aliasing seams between adjacent modules
+        ctx.fillRect(px, py, moduleSize + 0.35, moduleSize + 0.35);
+      }
+    }
+  }
+
+  ctx.restore();
+}
+
+function drawImageCentered(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  layer: ImageWatermarkLayer,
+  centerX: number,
+  centerY: number,
+  width: number,
+  height: number
+) {
+  ctx.save();
+  ctx.globalAlpha = layer.opacity;
+  ctx.drawImage(img, centerX - width / 2, centerY - height / 2, width, height);
+  ctx.restore();
+}
+
+function drawSingleWatermarkLayer(
   ctx: CanvasRenderingContext2D,
   targetWidth: number,
   targetHeight: number,
-  config: WatermarkConfig,
+  layer: WatermarkLayer,
+  customFonts: CustomFontRecord[],
+  assetsMap: Map<string, HTMLImageElement>,
   scaleFactor = 1
-) {
-  const validation = validateWatermarkConfig(config);
-  if (!validation.valid) return;
-
-  const effectiveFontSize = Math.max(8, config.fontSize * scaleFactor);
-  const effectiveLetterSpacing = config.letterSpacing * scaleFactor;
-  const effectiveStrokeWidth = config.strokeWidth * scaleFactor;
-  const effectiveMargin = config.margin * scaleFactor;
-  const effectiveSpacing = config.spacing * scaleFactor;
-
-  const { fontString } = resolveWatermarkFont(config, effectiveFontSize);
-  const lines = config.text.split('\n');
-  const textBox = measureTextBlock(ctx, lines, effectiveFontSize, fontString, effectiveLetterSpacing);
-
-  ctx.save();
-  ctx.font = fontString;
-  ctx.fillStyle = hexToRgba(config.color, config.opacity);
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-
-  const hasStroke = effectiveStrokeWidth > 0;
-  if (hasStroke) {
-    ctx.lineJoin = 'round';
-    ctx.miterLimit = 2;
-    ctx.lineWidth = effectiveStrokeWidth * 2;
-    ctx.strokeStyle = hexToRgba(config.strokeColor, config.opacity);
+): LayerHitBox | null {
+  if (!layer.visible || !isLayerContentValid(layer)) {
+    return null;
   }
 
-  const shadowColor = `rgba(0, 0, 0, ${Math.min(0.65, 0.38 * config.opacity)})`;
-  const shadowBlur = Math.max(4, effectiveFontSize * 0.14);
-  const shadowOffsetY = Math.max(2, effectiveFontSize * 0.05);
+  const effectiveMargin = layer.margin * scaleFactor;
+  const effectiveSpacing = layer.spacing * scaleFactor;
+  const rad = (layer.angle * Math.PI) / 180;
 
-  const rad = (config.angle * Math.PI) / 180;
-
-  if (config.mode === 'single') {
-    const rotated = computeRotatedBox(textBox.width, textBox.height, config.angle);
-    const anchor = computeAnchorCenter(
-      targetWidth,
-      targetHeight,
-      rotated.width,
-      rotated.height,
-      config.position,
-      effectiveMargin
-    );
-    ctx.translate(anchor.x, anchor.y);
-    ctx.rotate(rad);
-    drawTextLines(
+  if (layer.type === 'text') {
+    const effectiveFontSize = Math.max(8, layer.fontSize * scaleFactor);
+    const effectiveLetterSpacing = layer.letterSpacing * scaleFactor;
+    const effectiveStrokeWidth = layer.strokeWidth * scaleFactor;
+    const { fontString } = resolveLayerFontString(layer, effectiveFontSize, customFonts);
+    const lines = layer.text.split('\n');
+    const textBox = measureTextBlock(
       ctx,
       lines,
-      0,
-      0,
-      textBox.lineHeight,
-      effectiveLetterSpacing,
-      hasStroke,
-      config.shadowEnabled,
-      shadowColor,
-      shadowBlur,
-      shadowOffsetY
+      effectiveFontSize,
+      fontString,
+      effectiveLetterSpacing
     );
-  } else {
+
+    ctx.save();
+    ctx.font = fontString;
+    ctx.fillStyle = hexToRgba(layer.color, layer.opacity);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    const hasStroke = effectiveStrokeWidth > 0;
+    if (hasStroke) {
+      ctx.lineJoin = 'round';
+      ctx.miterLimit = 2;
+      ctx.lineWidth = effectiveStrokeWidth * 2;
+      ctx.strokeStyle = hexToRgba(layer.strokeColor, layer.opacity);
+    }
+
+    const shadowColor = `rgba(0, 0, 0, ${Math.min(0.65, 0.38 * layer.opacity)})`;
+    const shadowBlur = Math.max(4, effectiveFontSize * 0.14);
+    const shadowOffsetY = Math.max(2, effectiveFontSize * 0.05);
+
+    if (layer.mode === 'single') {
+      const rotated = computeRotatedBox(textBox.width, textBox.height, layer.angle);
+      const anchor = layer.isFreePosition
+        ? {
+            x: Math.round(layer.xNorm * targetWidth),
+            y: Math.round(layer.yNorm * targetHeight),
+          }
+        : computeAnchorCenter(
+            targetWidth,
+            targetHeight,
+            rotated.width,
+            rotated.height,
+            layer.position,
+            effectiveMargin
+          );
+
+      ctx.translate(anchor.x, anchor.y);
+      ctx.rotate(rad);
+      drawTextLines(
+        ctx,
+        lines,
+        0,
+        0,
+        textBox.lineHeight,
+        effectiveLetterSpacing,
+        hasStroke,
+        layer.shadowEnabled,
+        shadowColor,
+        shadowBlur,
+        shadowOffsetY
+      );
+      ctx.restore();
+
+      return {
+        layerId: layer.id,
+        centerX: anchor.x,
+        centerY: anchor.y,
+        width: textBox.width,
+        height: textBox.height,
+        angle: layer.angle,
+      };
+    }
+
     ctx.translate(targetWidth / 2, targetHeight / 2);
     ctx.rotate(rad);
     const positions = computeTiledPositions(
@@ -253,10 +418,193 @@ function drawWatermarkLayer(
         textBox.lineHeight,
         effectiveLetterSpacing,
         hasStroke,
-        config.shadowEnabled,
+        layer.shadowEnabled,
         shadowColor,
         shadowBlur,
         shadowOffsetY
+      );
+    }
+    ctx.restore();
+    return null;
+  }
+
+  if (layer.type === 'image') {
+    const img =
+      assetsMap.get(layer.imageDataUrl) ?? imageElementCache.get(layer.imageDataUrl);
+    if (!img) return null;
+
+    const baseDims = computeImageLayerDimensions(layer);
+    const drawW = Math.max(12, baseDims.width * scaleFactor);
+    const drawH = Math.max(12, baseDims.height * scaleFactor);
+
+    ctx.save();
+    if (layer.mode === 'single') {
+      const rotated = computeRotatedBox(drawW, drawH, layer.angle);
+      const anchor = layer.isFreePosition
+        ? {
+            x: Math.round(layer.xNorm * targetWidth),
+            y: Math.round(layer.yNorm * targetHeight),
+          }
+        : computeAnchorCenter(
+            targetWidth,
+            targetHeight,
+            rotated.width,
+            rotated.height,
+            layer.position,
+            effectiveMargin
+          );
+
+      ctx.translate(anchor.x, anchor.y);
+      ctx.rotate(rad);
+      drawImageCentered(ctx, img, layer, 0, 0, drawW, drawH);
+      ctx.restore();
+
+      return {
+        layerId: layer.id,
+        centerX: anchor.x,
+        centerY: anchor.y,
+        width: drawW,
+        height: drawH,
+        angle: layer.angle,
+      };
+    }
+
+    ctx.translate(targetWidth / 2, targetHeight / 2);
+    ctx.rotate(rad);
+    const positions = computeTiledPositions(
+      targetWidth,
+      targetHeight,
+      drawW,
+      drawH,
+      effectiveSpacing
+    );
+    for (const pt of positions) {
+      drawImageCentered(ctx, img, layer, pt.x, pt.y, drawW, drawH);
+    }
+    ctx.restore();
+    return null;
+  }
+
+  // QR Code layer
+  const qrSize = Math.max(24, layer.size * scaleFactor);
+  ctx.save();
+  if (layer.mode === 'single') {
+    const rotated = computeRotatedBox(qrSize, qrSize, layer.angle);
+    const anchor = layer.isFreePosition
+      ? {
+          x: Math.round(layer.xNorm * targetWidth),
+          y: Math.round(layer.yNorm * targetHeight),
+        }
+      : computeAnchorCenter(
+          targetWidth,
+          targetHeight,
+          rotated.width,
+          rotated.height,
+          layer.position,
+          effectiveMargin
+        );
+
+    ctx.translate(anchor.x, anchor.y);
+    ctx.rotate(rad);
+    drawQrCodeCentered(ctx, layer, 0, 0, qrSize);
+    ctx.restore();
+
+    return {
+      layerId: layer.id,
+      centerX: anchor.x,
+      centerY: anchor.y,
+      width: qrSize,
+      height: qrSize,
+      angle: layer.angle,
+    };
+  }
+
+  ctx.translate(targetWidth / 2, targetHeight / 2);
+  ctx.rotate(rad);
+  const positions = computeTiledPositions(
+    targetWidth,
+    targetHeight,
+    qrSize,
+    qrSize,
+    effectiveSpacing
+  );
+  for (const pt of positions) {
+    drawQrCodeCentered(ctx, layer, pt.x, pt.y, qrSize);
+  }
+  ctx.restore();
+  return null;
+}
+
+function drawPreviewSelectionOverlay(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  hitBoxes: LayerHitBox[],
+  overlay?: PreviewOverlayOptions
+) {
+  if (!overlay?.showSelectionOverlay) return;
+
+  // Draw center alignment snap lines when dragging near canvas center
+  if (overlay.snapGuides?.x || overlay.snapGuides?.y) {
+    ctx.save();
+    ctx.strokeStyle = '#ef7e1c';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    if (overlay.snapGuides.x) {
+      ctx.beginPath();
+      ctx.moveTo(width / 2, 0);
+      ctx.lineTo(width / 2, height);
+      ctx.stroke();
+    }
+    if (overlay.snapGuides.y) {
+      ctx.beginPath();
+      ctx.moveTo(0, height / 2);
+      ctx.lineTo(width, height / 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  if (!overlay.selectedLayerId) return;
+  const activeBox = hitBoxes.find((b) => b.layerId === overlay.selectedLayerId);
+  if (!activeBox) return;
+
+  const isLocked = overlay.lockedLayerIds?.has(activeBox.layerId) ?? false;
+  const corners = getRotatedBoxCorners(activeBox);
+
+  ctx.save();
+  ctx.strokeStyle = isLocked ? '#94A3B8' : '#ef7e1c';
+  ctx.lineWidth = Math.max(1.5, Math.min(3, width / 500));
+  if (isLocked) {
+    ctx.setLineDash([5, 4]);
+  }
+  ctx.beginPath();
+  ctx.moveTo(corners[0].x, corners[0].y);
+  ctx.lineTo(corners[1].x, corners[1].y);
+  ctx.lineTo(corners[2].x, corners[2].y);
+  ctx.lineTo(corners[3].x, corners[3].y);
+  ctx.closePath();
+  ctx.stroke();
+
+  if (!isLocked) {
+    ctx.setLineDash([]);
+    const handleSize = Math.max(8, Math.min(12, width / 95));
+    const halfHandle = handleSize / 2;
+    for (const corner of corners) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.strokeStyle = '#ef7e1c';
+      ctx.lineWidth = 2;
+      ctx.fillRect(
+        corner.x - halfHandle,
+        corner.y - halfHandle,
+        handleSize,
+        handleSize
+      );
+      ctx.strokeRect(
+        corner.x - halfHandle,
+        corner.y - halfHandle,
+        handleSize,
+        handleSize
       );
     }
   }
@@ -264,88 +612,141 @@ function drawWatermarkLayer(
   ctx.restore();
 }
 
-export function renderWatermarkToCanvas(
+function resolveWorkspaceCanvasBounds(
+  ctx: CanvasRenderingContext2D,
+  layers: WatermarkLayer[],
+  output: OutputSettings,
+  customFonts: CustomFontRecord[]
+): { width: number; height: number } {
+  const firstVisible = layers.find((l) => l.visible && isLayerContentValid(l));
+
+  let autoFallback = { width: 1024, height: 768 };
+  if (layers.some((l) => l.visible && l.mode === 'tiled')) {
+    autoFallback = { width: 1024, height: 1024 };
+  } else if (
+    layers.filter((l) => l.visible).length === 1 &&
+    firstVisible?.type === 'text' &&
+    firstVisible.mode === 'single' &&
+    !firstVisible.isFreePosition &&
+    firstVisible.position === 'center'
+  ) {
+    const { fontString } = resolveLayerFontString(
+      firstVisible,
+      firstVisible.fontSize,
+      customFonts
+    );
+    const lines = firstVisible.text.split('\n');
+    const textBox = measureTextBlock(
+      ctx,
+      lines,
+      firstVisible.fontSize,
+      fontString,
+      firstVisible.letterSpacing
+    );
+    autoFallback = resolveCanvasDimensions(
+      'auto',
+      textBox,
+      firstVisible.angle,
+      firstVisible.mode
+    );
+  }
+
+  return resolveOutputDimensions(output, autoFallback);
+}
+
+export function renderWorkspaceToCanvas(
   canvas: HTMLCanvasElement,
-  config: WatermarkConfig,
-  options?: { previewScale?: number }
+  layers: WatermarkLayer[],
+  output: OutputSettings,
+  customFonts: CustomFontRecord[] = [],
+  assetsMap: Map<string, HTMLImageElement> = imageElementCache,
+  options?: PreviewOverlayOptions
 ): RenderResult {
   const ctx = canvas.getContext('2d');
   if (!ctx) {
-    return { width: 800, height: 600 };
+    return { width: 1024, height: 768, hitBoxes: [] };
   }
 
-  const { fontString } = resolveWatermarkFont(config, config.fontSize);
-  const validation = validateWatermarkConfig(config);
-  const lines = validation.valid ? config.text.split('\n') : [''];
-
-  const textBox = measureTextBlock(
-    ctx,
-    lines,
-    config.fontSize,
-    fontString,
-    config.letterSpacing
-  );
-  const dimensions = resolveCanvasDimensions(
-    config.canvasPreset,
-    textBox,
-    config.angle,
-    config.mode
-  );
-
-  const scale = options?.previewScale ?? 1;
-  const targetWidth = Math.max(1, Math.round(dimensions.width * scale));
-  const targetHeight = Math.max(1, Math.round(dimensions.height * scale));
-
-  if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
-    canvas.width = targetWidth;
-    canvas.height = targetHeight;
+  const dimensions = resolveWorkspaceCanvasBounds(ctx, layers, output, customFonts);
+  if (canvas.width !== dimensions.width || canvas.height !== dimensions.height) {
+    canvas.width = dimensions.width;
+    canvas.height = dimensions.height;
   }
 
   ctx.save();
-  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, dimensions.width, dimensions.height);
 
-  if (!supportsTransparency(config.format)) {
+  if (!supportsTransparency(output.format)) {
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, dimensions.width, dimensions.height);
   }
 
-  if (validation.valid) {
-    drawWatermarkLayer(ctx, dimensions.width, dimensions.height, config, 1);
+  const hitBoxes: LayerHitBox[] = [];
+  for (const layer of layers) {
+    const hitBox = drawSingleWatermarkLayer(
+      ctx,
+      dimensions.width,
+      dimensions.height,
+      layer,
+      customFonts,
+      assetsMap,
+      1
+    );
+    if (hitBox) {
+      hitBoxes.push(hitBox);
+    }
   }
 
+  drawPreviewSelectionOverlay(ctx, dimensions.width, dimensions.height, hitBoxes, options);
   ctx.restore();
-  return dimensions;
+
+  return {
+    width: dimensions.width,
+    height: dimensions.height,
+    hitBoxes,
+  };
 }
 
-export function loadImageElement(src: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('無法載入圖片'));
-    img.src = src;
-  });
-}
-
-export function renderCompositeToCanvas(
+export function renderCompositeWorkspaceToCanvas(
   canvas: HTMLCanvasElement,
   image: HTMLImageElement,
-  config: WatermarkConfig,
-  options?: { maxPreviewDimension?: number }
+  layers: WatermarkLayer[],
+  output: OutputSettings,
+  customFonts: CustomFontRecord[] = [],
+  assetsMap: Map<string, HTMLImageElement> = imageElementCache,
+  options?: PreviewOverlayOptions & {
+    maxPreviewDimension?: number;
+    minPreviewDimension?: number;
+  }
 ): RenderResult {
   const ctx = canvas.getContext('2d');
   const naturalW = Math.max(1, image.naturalWidth || image.width);
   const naturalH = Math.max(1, image.naturalHeight || image.height);
 
-  let drawW = naturalW;
-  let drawH = naturalH;
+  const targetOut =
+    output.canvasPreset === 'custom'
+      ? resolveOutputDimensions(output, { width: naturalW, height: naturalH })
+      : { width: naturalW, height: naturalH };
+
+  let drawW = targetOut.width;
+  let drawH = targetOut.height;
+
+  if (options?.minPreviewDimension) {
+    const maxDim = Math.max(drawW, drawH);
+    if (maxDim > 0 && maxDim < options.minPreviewDimension) {
+      const ratio = options.minPreviewDimension / maxDim;
+      drawW = Math.max(1, Math.round(drawW * ratio));
+      drawH = Math.max(1, Math.round(drawH * ratio));
+    }
+  }
 
   if (options?.maxPreviewDimension) {
-    const maxDim = Math.max(naturalW, naturalH);
+    const maxDim = Math.max(drawW, drawH);
     if (maxDim > options.maxPreviewDimension) {
       const ratio = options.maxPreviewDimension / maxDim;
-      drawW = Math.max(1, Math.round(naturalW * ratio));
-      drawH = Math.max(1, Math.round(naturalH * ratio));
+      drawW = Math.max(1, Math.round(drawW * ratio));
+      drawH = Math.max(1, Math.round(drawH * ratio));
     }
   }
 
@@ -354,33 +755,56 @@ export function renderCompositeToCanvas(
     canvas.height = drawH;
   }
 
-  if (!ctx) return { width: naturalW, height: naturalH };
+  if (!ctx) return { width: targetOut.width, height: targetOut.height, hitBoxes: [] };
 
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, drawW, drawH);
 
-  if (!supportsTransparency(config.format)) {
+  if (!supportsTransparency(output.format)) {
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, drawW, drawH);
   }
 
+  // Draw base image scaled cleanly (preserving cover or full stretch to custom output bounds)
   ctx.drawImage(image, 0, 0, drawW, drawH);
 
-  const exportScale = computeOverlayScaleFactor(naturalW, naturalH);
-  const previewRatio = drawW / naturalW;
-  drawWatermarkLayer(ctx, drawW, drawH, config, exportScale * previewRatio);
+  const exportScale = computeOverlayScaleFactor(targetOut.width, targetOut.height);
+  const previewRatio = drawW / targetOut.width;
+  const hitBoxes: LayerHitBox[] = [];
 
+  for (const layer of layers) {
+    const hitBox = drawSingleWatermarkLayer(
+      ctx,
+      drawW,
+      drawH,
+      layer,
+      customFonts,
+      assetsMap,
+      exportScale * previewRatio
+    );
+    if (hitBox) {
+      hitBoxes.push(hitBox);
+    }
+  }
+
+  drawPreviewSelectionOverlay(ctx, drawW, drawH, hitBoxes, options);
   ctx.restore();
-  return { width: naturalW, height: naturalH };
+
+  return {
+    width: targetOut.width,
+    height: targetOut.height,
+    hitBoxes,
+  };
 }
 
-async function canvasToBlob(
+export async function canvasToBlob(
   canvas: HTMLCanvasElement,
-  format: WatermarkConfig['format']
+  format: OutputSettings['format'],
+  quality = 0.92
 ): Promise<Blob> {
   const mime = getMimeType(format);
-  const quality = format === 'png' ? undefined : 0.94;
+  const effectiveQuality = format === 'png' ? undefined : Math.min(1, Math.max(0.1, quality));
 
   return new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(
@@ -392,64 +816,121 @@ async function canvasToBlob(
         }
       },
       mime,
-      quality
+      effectiveQuality
     );
   });
 }
 
-export async function exportWatermarkBlob(config: WatermarkConfig): Promise<{
-  blob: Blob;
-  width: number;
-  height: number;
-}> {
-  await ensureWatermarkFontLoaded(config);
-  const offscreen = document.createElement('canvas');
-  const dimensions = renderWatermarkToCanvas(offscreen, config, { previewScale: 1 });
-  const blob = await canvasToBlob(offscreen, config.format);
-  return { blob, width: dimensions.width, height: dimensions.height };
-}
-
-export async function exportCompositeBlob(
-  photo: UploadedPhoto,
-  config: WatermarkConfig
+export async function exportWorkspaceBlob(
+  layers: WatermarkLayer[],
+  output: OutputSettings,
+  customFonts: CustomFontRecord[] = []
 ): Promise<{
   blob: Blob;
   width: number;
   height: number;
 }> {
-  const [image] = await Promise.all([
-    loadImageElement(photo.url),
-    ensureWatermarkFontLoaded(config),
+  const [assetsMap] = await Promise.all([
+    preloadLayerAssets(layers),
+    ensureAllLayerFontsLoaded(layers, customFonts),
   ]);
   const offscreen = document.createElement('canvas');
-  const dimensions = renderCompositeToCanvas(offscreen, image, config);
-  const blob = await canvasToBlob(offscreen, config.format);
-  return { blob, width: dimensions.width, height: dimensions.height };
+  const rendered = renderWorkspaceToCanvas(offscreen, layers, output, customFonts, assetsMap);
+  const blob = await canvasToBlob(offscreen, output.format, output.quality);
+  return { blob, width: rendered.width, height: rendered.height };
 }
 
-export async function exportBatchCompositeZip(
+export async function exportCompositeWorkspaceBlob(
+  photo: UploadedPhoto,
+  layers: WatermarkLayer[],
+  output: OutputSettings,
+  customFonts: CustomFontRecord[] = []
+): Promise<{
+  blob: Blob;
+  width: number;
+  height: number;
+}> {
+  const [image, assetsMap] = await Promise.all([
+    loadImageElement(photo.url),
+    preloadLayerAssets(layers),
+    ensureAllLayerFontsLoaded(layers, customFonts),
+  ]);
+  const offscreen = document.createElement('canvas');
+  const rendered = renderCompositeWorkspaceToCanvas(
+    offscreen,
+    image,
+    layers,
+    output,
+    customFonts,
+    assetsMap
+  );
+  const blob = await canvasToBlob(offscreen, output.format, output.quality);
+  return { blob, width: rendered.width, height: rendered.height };
+}
+
+export async function exportBatchWorkspaceZip(
   photos: UploadedPhoto[],
-  config: WatermarkConfig
-): Promise<Blob> {
+  layers: WatermarkLayer[],
+  output: OutputSettings,
+  customFonts: CustomFontRecord[] = [],
+  onProgress?: (
+    photoId: string,
+    status: BatchItemStatus,
+    completedCount: number,
+    totalCount: number,
+    error?: string
+  ) => void
+): Promise<{ zipBlob: Blob; successCount: number; failCount: number }> {
   const zip = new JSZip();
   const usedNames = new Set<string>();
+  let successCount = 0;
+  let failCount = 0;
 
-  for (const photo of photos) {
-    const { blob } = await exportCompositeBlob(photo, config);
-    let filename = buildCompositeFilename(photo.name, config.format);
-    if (usedNames.has(filename)) {
-      const dotIdx = filename.lastIndexOf('.');
-      const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
-      const ext = dotIdx > 0 ? filename.slice(dotIdx) : '';
-      let counter = 2;
-      while (usedNames.has(`${stem}-${counter}${ext}`)) {
-        counter += 1;
+  await Promise.all([
+    preloadLayerAssets(layers),
+    ensureAllLayerFontsLoaded(layers, customFonts),
+  ]);
+
+  for (let i = 0; i < photos.length; i += 1) {
+    const photo = photos[i];
+    onProgress?.(photo.id, 'processing', successCount + failCount, photos.length);
+
+    try {
+      const { blob } = await exportCompositeWorkspaceBlob(photo, layers, output, customFonts);
+      const withoutExt = photo.name.replace(/\.[^/.]+$/, '').trim() || 'photo';
+      const sanitized = withoutExt
+        .replace(/[\\/:*?"<>|]/g, '')
+        .replace(/\s+/g, '-')
+        .slice(0, 36);
+      let filename = `${sanitized || 'photo'}-watermarked.${output.format}`;
+
+      if (usedNames.has(filename)) {
+        const dotIdx = filename.lastIndexOf('.');
+        const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
+        const ext = dotIdx > 0 ? filename.slice(dotIdx) : '';
+        let counter = 2;
+        while (usedNames.has(`${stem}-${counter}${ext}`)) {
+          counter += 1;
+        }
+        filename = `${stem}-${counter}${ext}`;
       }
-      filename = `${stem}-${counter}${ext}`;
+
+      usedNames.add(filename);
+      zip.file(filename, blob);
+      successCount += 1;
+      onProgress?.(photo.id, 'success', successCount + failCount, photos.length);
+    } catch (err) {
+      failCount += 1;
+      onProgress?.(
+        photo.id,
+        'error',
+        successCount + failCount,
+        photos.length,
+        err instanceof Error ? err.message : '處理失敗'
+      );
     }
-    usedNames.add(filename);
-    zip.file(filename, blob);
   }
 
-  return zip.generateAsync({ type: 'blob' });
+  const zipBlob = await zip.generateAsync({ type: 'blob' });
+  return { zipBlob, successCount, failCount };
 }

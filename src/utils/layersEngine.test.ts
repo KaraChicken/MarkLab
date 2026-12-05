@@ -1,0 +1,114 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  DEFAULT_OUTPUT_SETTINGS,
+  computeAspectLockedDimension,
+  computeImageLayerDimensions,
+  createDefaultTextLayer,
+  createImageLayer,
+  createQrLayer,
+  duplicateLayer,
+  formatBytes,
+  hitTestCornerHandle,
+  hitTestRotatedBox,
+  moveLayerInStack,
+  resolveOutputDimensions,
+  snapDragPosition,
+  validateLayers,
+} from './layersEngine';
+import { resolveLayerFontString } from './fontLoader';
+
+test('layer creation and validation handle text, image logo, and qr layers', () => {
+  const textLayer = createDefaultTextLayer({ text: '' });
+  const qrLayer = createQrLayer({ content: 'https://clearmark.app' });
+  const imgLayer = createImageLayer({
+    imageDataUrl: 'data:image/png;base64,AAA',
+    imageName: 'brand.png',
+    naturalWidth: 400,
+    naturalHeight: 200,
+    size: 120,
+  });
+
+  assert.equal(validateLayers([textLayer]).valid, false);
+  assert.equal(validateLayers([{ ...qrLayer, visible: false }]).valid, false);
+  assert.equal(validateLayers([textLayer, qrLayer]).valid, true);
+  assert.equal(validateLayers([imgLayer]).valid, true);
+  assert.deepEqual(computeImageLayerDimensions(imgLayer), { width: 120, height: 60 });
+});
+
+test('moveLayerInStack and duplicateLayer update layer ordering and offset cleanly', () => {
+  const a = createDefaultTextLayer({ id: 'a', name: 'Layer A' });
+  const b = createQrLayer({ id: 'b', name: 'Layer B' });
+  const c = createDefaultTextLayer({ id: 'c', name: 'Layer C' });
+
+  const movedUp = moveLayerInStack([a, b, c], 'a', 'up');
+  assert.deepEqual(
+    movedUp.map((l) => l.id),
+    ['b', 'a', 'c']
+  );
+
+  const movedDown = moveLayerInStack(movedUp, 'c', 'down');
+  assert.deepEqual(
+    movedDown.map((l) => l.id),
+    ['b', 'c', 'a']
+  );
+
+  const copy = duplicateLayer(a);
+  assert.notEqual(copy.id, a.id);
+  assert.equal(copy.isFreePosition, true);
+  assert.equal(copy.locked, false);
+});
+
+test('snapDragPosition snaps near canvas center on X and Y independently', () => {
+  const nearCenter = snapDragPosition(0.508, 0.492);
+  assert.equal(nearCenter.snappedX, true);
+  assert.equal(nearCenter.snappedY, true);
+  assert.equal(nearCenter.xNorm, 0.5);
+  assert.equal(nearCenter.yNorm, 0.5);
+
+  const offCenter = snapDragPosition(0.25, 0.505);
+  assert.equal(offCenter.snappedX, false);
+  assert.equal(offCenter.snappedY, true);
+  assert.equal(offCenter.xNorm, 0.25);
+  assert.equal(offCenter.yNorm, 0.5);
+});
+
+test('hitTestRotatedBox and hitTestCornerHandle detect body and corner resize handles', () => {
+  const box = { centerX: 200, centerY: 150, width: 100, height: 60, angle: 0 };
+  assert.equal(hitTestRotatedBox(210, 155, box), true);
+  assert.equal(hitTestRotatedBox(320, 150, box), false);
+
+  // Top-left corner is at (150, 120)
+  assert.equal(hitTestCornerHandle(152, 122, box), 0);
+  // Bottom-right corner is at (250, 180)
+  assert.equal(hitTestCornerHandle(249, 179, box), 2);
+  assert.equal(hitTestCornerHandle(200, 150, box), -1);
+});
+
+test('computeAspectLockedDimension and resolveOutputDimensions handle custom sizing', () => {
+  const locked = computeAspectLockedDimension('width', 2000, 1000, 500);
+  assert.deepEqual(locked, { width: 2000, height: 1000 });
+
+  const customOut = resolveOutputDimensions(
+    { ...DEFAULT_OUTPUT_SETTINGS, canvasPreset: 'custom', customWidth: 1600, customHeight: 900 },
+    { width: 640, height: 320 }
+  );
+  assert.deepEqual(customOut, { width: 1600, height: 900 });
+
+  assert.equal(formatBytes(512), '512 B');
+  assert.equal(formatBytes(2048), '2.0 KB');
+  assert.equal(formatBytes(1572864), '1.50 MB');
+});
+
+test('resolveLayerFontString resolves uploaded custom font family when selected', () => {
+  const customFonts = [
+    { id: 'f1', name: 'MyFont', familyName: 'ClearMarkCustom_f1' },
+  ];
+  const resolved = resolveLayerFontString(
+    { fontStyle: 'custom', fontWeight: '600', customFontId: 'f1' },
+    42,
+    customFonts
+  );
+  assert.match(resolved.fontFamily, /ClearMarkCustom_f1/);
+  assert.match(resolved.fontString, /^600 42px/);
+});

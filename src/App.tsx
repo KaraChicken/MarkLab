@@ -1,24 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ControlPanel } from './components/ControlPanel';
 import { PreviewStage } from './components/PreviewStage';
 import { TopBar } from './components/TopBar';
 import {
   UploadedPhoto,
-  exportBatchCompositeZip,
-  exportCompositeBlob,
-  exportWatermarkBlob,
+  exportBatchWorkspaceZip,
+  exportCompositeWorkspaceBlob,
+  exportWorkspaceBlob,
   loadImageElement,
 } from './utils/canvasRenderer';
-import {
-  DEFAULT_WATERMARK_CONFIG,
-  ExportFormat,
-  PreviewBackdrop,
-  WatermarkConfig,
-  buildCompositeFilename,
-  buildExportFilename,
-  resolveBackdropTextColor,
-  validateWatermarkConfig,
-} from './utils/watermarkEngine';
+import { registerCustomFontFromFile, restoreCustomFonts } from './utils/fontLoader';
 import {
   HistoryState,
   canRedo as hasRedoHistory,
@@ -29,55 +20,107 @@ import {
   replacePresentState,
   undoHistoryState,
 } from './utils/historyState';
+import {
+  ComparisonMode,
+  CustomFontRecord,
+  DEFAULT_OUTPUT_SETTINGS,
+  OutputSettings,
+  SavedStylePreset,
+  WatermarkLayer,
+  createDefaultTextLayer,
+  createImageLayer,
+  createQrLayer,
+  duplicateLayer,
+  moveLayerInStack,
+  sanitizeLayerPatch,
+  validateLayers,
+} from './utils/layersEngine';
+import {
+  loadAutoSavedWorkspace,
+  loadSavedPresets,
+  saveAutoSavedWorkspace,
+  savePresets,
+} from './utils/storage';
+import {
+  ExportFormat,
+  PreviewBackdrop,
+  buildCompositeFilename,
+  buildExportFilename,
+  resolveBackdropTextColor,
+} from './utils/watermarkEngine';
 
 interface WorkspaceSnapshot {
-  config: WatermarkConfig;
+  layers: WatermarkLayer[];
+  selectedLayerId: string;
+  output: OutputSettings;
   activePresetId: string;
 }
 
-const CONTINUOUS_KEYS: ReadonlySet<keyof WatermarkConfig> = new Set([
+const CONTINUOUS_LAYER_KEYS = new Set([
   'text',
   'opacity',
   'fontSize',
+  'size',
   'angle',
   'margin',
   'spacing',
   'letterSpacing',
   'strokeWidth',
+  'content',
 ]);
 
-function areWatermarkConfigsEqual(a: WatermarkConfig, b: WatermarkConfig): boolean {
-  return (
-    a.text === b.text &&
-    a.opacity === b.opacity &&
-    a.fontSize === b.fontSize &&
-    a.angle === b.angle &&
-    a.color === b.color &&
-    a.mode === b.mode &&
-    a.position === b.position &&
-    a.margin === b.margin &&
-    a.spacing === b.spacing &&
-    a.canvasPreset === b.canvasPreset &&
-    a.fontStyle === b.fontStyle &&
-    a.fontWeight === b.fontWeight &&
-    a.letterSpacing === b.letterSpacing &&
-    a.strokeWidth === b.strokeWidth &&
-    a.strokeColor === b.strokeColor &&
-    a.shadowEnabled === b.shadowEnabled &&
-    a.format === b.format
-  );
-}
+const CONTINUOUS_OUTPUT_KEYS = new Set(['customWidth', 'customHeight', 'quality']);
 
 function areSnapshotsEqual(a: WorkspaceSnapshot, b: WorkspaceSnapshot): boolean {
-  return a.activePresetId === b.activePresetId && areWatermarkConfigsEqual(a.config, b.config);
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
-function getCoalesceKey(patch: Partial<WatermarkConfig>): string | undefined {
-  const keys = Object.keys(patch) as (keyof WatermarkConfig)[];
-  if (keys.length === 1 && CONTINUOUS_KEYS.has(keys[0])) {
-    return keys[0];
+function createInitialSnapshot(): {
+  snapshot: WorkspaceSnapshot;
+  backdrop: PreviewBackdrop;
+  customFonts: CustomFontRecord[];
+} {
+  const saved = loadAutoSavedWorkspace();
+  if (saved && saved.layers.length > 0) {
+    const firstId = saved.layers[0].id;
+    const validSelected = saved.layers.some((l) => l.id === saved.selectedLayerId)
+      ? saved.selectedLayerId
+      : firstId;
+    return {
+      snapshot: {
+        layers: saved.layers,
+        selectedLayerId: validSelected,
+        output: { ...DEFAULT_OUTPUT_SETTINGS, ...saved.output },
+        activePresetId: saved.activePresetId || 'custom',
+      },
+      backdrop: saved.backdrop === 'photo' ? 'checkerboard' : saved.backdrop || 'checkerboard',
+      customFonts: Array.isArray(saved.customFonts) ? saved.customFonts : [],
+    };
   }
-  return undefined;
+
+  const initialLayer = createDefaultTextLayer({ id: 'layer-text-default' });
+  return {
+    snapshot: {
+      layers: [initialLayer],
+      selectedLayerId: initialLayer.id,
+      output: DEFAULT_OUTPUT_SETTINGS,
+      activePresetId: 'diagonal-stamp',
+    },
+    backdrop: 'checkerboard',
+    customFonts: [],
+  };
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('無法讀取檔案'));
+    };
+    reader.onerror = () => reject(new Error('無法讀取檔案'));
+    reader.readAsDataURL(file);
+  });
 }
 
 function triggerDownload(blob: Blob, filename: string) {
@@ -92,41 +135,350 @@ function triggerDownload(blob: Blob, filename: string) {
 }
 
 export default function App() {
+  const initialState = useMemo(() => createInitialSnapshot(), []);
+
   const [history, setHistory] = useState<HistoryState<WorkspaceSnapshot>>(() =>
-    createHistoryState({
-      config: DEFAULT_WATERMARK_CONFIG,
-      activePresetId: 'diagonal-stamp',
-    })
+    createHistoryState(initialState.snapshot)
   );
-  const { config, activePresetId } = history.present;
+  const { layers, selectedLayerId, output, activePresetId } = history.present;
   const canUndo = hasUndoHistory(history);
   const canRedo = hasRedoHistory(history);
 
-  const [backdrop, setBackdrop] = useState<PreviewBackdrop>('checkerboard');
+  const [backdrop, setBackdrop] = useState<PreviewBackdrop>(initialState.backdrop);
+  const [customFonts, setCustomFonts] = useState<CustomFontRecord[]>(initialState.customFonts);
+  const [savedPresets, setSavedPresets] = useState<SavedStylePreset[]>(() =>
+    loadSavedPresets()
+  );
+
   const [photos, setPhotos] = useState<UploadedPhoto[]>([]);
   const [activePhotoIndex, setActivePhotoIndex] = useState(0);
+  const [comparisonMode, setComparisonMode] = useState<ComparisonMode>('composite');
   const [dimensions, setDimensions] = useState<{ width: number; height: number }>({
     width: 720,
     height: 360,
   });
+
+  const [estimatedFileSize, setEstimatedFileSize] = useState<number | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [isExportingComposite, setIsExportingComposite] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{
+    completed: number;
+    total: number;
+  } | null>(null);
   const [exportMessage, setExportMessage] = useState<string | null>(null);
+  const [fontUploadError, setFontUploadError] = useState<string | null>(null);
   const [hasCustomColor, setHasCustomColor] = useState(false);
 
-  const validation = validateWatermarkConfig(config);
+  const validation = useMemo(() => validateLayers(layers), [layers]);
 
-  const handleConfigChange = useCallback((patch: Partial<WatermarkConfig>) => {
-    if ('color' in patch) {
-      setHasCustomColor(true);
+  // Restore any persisted custom fonts into document.fonts on mount
+  useEffect(() => {
+    if (customFonts.length > 0) {
+      void restoreCustomFonts(customFonts);
     }
-    const coalesceKey = getCoalesceKey(patch);
+  }, [customFonts]);
+
+  // Auto-save current editing workspace to localStorage
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      saveAutoSavedWorkspace({
+        layers,
+        selectedLayerId,
+        activePresetId,
+        backdrop: backdrop === 'photo' ? 'checkerboard' : backdrop,
+        output,
+        customFonts,
+        savedAt: Date.now(),
+      });
+    }, 320);
+    return () => window.clearTimeout(timer);
+  }, [layers, selectedLayerId, activePresetId, backdrop, output, customFonts]);
+
+  // Estimate output file size whenever layers, output settings, or active photo change
+  useEffect(() => {
+    if (!validation.valid) {
+      setEstimatedFileSize(null);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const activePhoto = backdrop === 'photo' ? photos[activePhotoIndex] : undefined;
+        const result = activePhoto
+          ? await exportCompositeWorkspaceBlob(activePhoto, layers, output, customFonts)
+          : await exportWorkspaceBlob(layers, output, customFonts);
+        if (!cancelled) {
+          setEstimatedFileSize(result.blob.size);
+        }
+      } catch {
+        if (!cancelled) setEstimatedFileSize(null);
+      }
+    }, 320);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [layers, output, customFonts, backdrop, photos, activePhotoIndex, validation.valid]);
+
+  const handleSelectLayer = useCallback((layerId: string) => {
+    setHistory((prev) => {
+      if (prev.present.selectedLayerId === layerId) return prev;
+      return replacePresentState(prev, {
+        ...prev.present,
+        selectedLayerId: layerId,
+      });
+    });
+  }, []);
+
+  const handleUpdateLayer = useCallback(
+    (layerId: string, patch: Record<string, unknown>, explicitCoalesceKey?: string) => {
+      if ('color' in patch) {
+        setHasCustomColor(true);
+      }
+
+      const keys = Object.keys(patch);
+      const inferredCoalesce =
+        explicitCoalesceKey ??
+        (keys.length === 1 && CONTINUOUS_LAYER_KEYS.has(keys[0])
+          ? `${layerId}:${keys[0]}`
+          : undefined);
+
+      setHistory((prev) => {
+        const nextLayers = prev.present.layers.map((layer) =>
+          layer.id === layerId ? sanitizeLayerPatch(layer, patch) : layer
+        );
+        return pushHistoryState(
+          prev,
+          {
+            ...prev.present,
+            layers: nextLayers,
+            activePresetId: 'custom',
+          },
+          {
+            coalesceKey: inferredCoalesce,
+            isEqual: areSnapshotsEqual,
+          }
+        );
+      });
+    },
+    []
+  );
+
+  const handleAddTextLayer = useCallback(() => {
+    setHistory((prev) => {
+      const count = prev.present.layers.filter((l) => l.type === 'text').length;
+      const newLayer = createDefaultTextLayer({
+        name: `文字圖層 ${count + 1}`,
+        text: '© ClearMark 浮水印',
+        color: backdrop === 'dark' ? '#FFFFFF' : '#0F172A',
+        isFreePosition: true,
+        xNorm: 0.5,
+        yNorm: Math.min(0.85, 0.42 + count * 0.1),
+      });
+      return pushHistoryState(
+        prev,
+        {
+          ...prev.present,
+          layers: [...prev.present.layers, newLayer],
+          selectedLayerId: newLayer.id,
+          activePresetId: 'custom',
+        },
+        { isEqual: areSnapshotsEqual }
+      );
+    });
+  }, [backdrop]);
+
+  const handleAddLogoFile = useCallback(async (file: File) => {
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const img = await loadImageElement(dataUrl);
+      const naturalWidth = Math.max(1, img.naturalWidth || img.width || 300);
+      const naturalHeight = Math.max(1, img.naturalHeight || img.height || 300);
+
+      const newLayer = createImageLayer({
+        imageDataUrl: dataUrl,
+        imageName: file.name,
+        naturalWidth,
+        naturalHeight,
+      });
+
+      setHistory((prev) =>
+        pushHistoryState(
+          prev,
+          {
+            ...prev.present,
+            layers: [...prev.present.layers, newLayer],
+            selectedLayerId: newLayer.id,
+            activePresetId: 'custom',
+          },
+          { isEqual: areSnapshotsEqual }
+        )
+      );
+      setExportMessage(`已新增 Logo 圖層：${file.name}`);
+    } catch {
+      setExportMessage('Logo 圖片載入失敗，請確認格式為 PNG 或 SVG');
+    }
+  }, []);
+
+  const handleReplaceLogoFile = useCallback(async (layerId: string, file: File) => {
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const img = await loadImageElement(dataUrl);
+      const naturalWidth = Math.max(1, img.naturalWidth || img.width || 300);
+      const naturalHeight = Math.max(1, img.naturalHeight || img.height || 300);
+
+      setHistory((prev) =>
+        pushHistoryState(
+          prev,
+          {
+            ...prev.present,
+            layers: prev.present.layers.map((layer) =>
+              layer.id === layerId && layer.type === 'image'
+                ? {
+                    ...layer,
+                    imageDataUrl: dataUrl,
+                    imageName: file.name,
+                    naturalWidth,
+                    naturalHeight,
+                  }
+                : layer
+            ),
+            activePresetId: 'custom',
+          },
+          { isEqual: areSnapshotsEqual }
+        )
+      );
+      setExportMessage(`已更換 Logo：${file.name}`);
+    } catch {
+      setExportMessage('Logo 圖片更換失敗，請重試');
+    }
+  }, []);
+
+  const handleAddQrLayer = useCallback(() => {
+    setHistory((prev) => {
+      const count = prev.present.layers.filter((l) => l.type === 'qrcode').length;
+      const newLayer = createQrLayer({
+        name: count > 0 ? `QR Code ${count + 1}` : 'QR Code',
+        isFreePosition: true,
+        xNorm: 0.78,
+        yNorm: 0.76,
+      });
+      return pushHistoryState(
+        prev,
+        {
+          ...prev.present,
+          layers: [...prev.present.layers, newLayer],
+          selectedLayerId: newLayer.id,
+          activePresetId: 'custom',
+        },
+        { isEqual: areSnapshotsEqual }
+      );
+    });
+  }, []);
+
+  const handleDuplicateLayer = useCallback((layerId: string) => {
+    setHistory((prev) => {
+      const idx = prev.present.layers.findIndex((l) => l.id === layerId);
+      if (idx === -1) return prev;
+      const copy = duplicateLayer(prev.present.layers[idx]);
+      const nextLayers = [...prev.present.layers];
+      nextLayers.splice(idx + 1, 0, copy);
+      return pushHistoryState(
+        prev,
+        {
+          ...prev.present,
+          layers: nextLayers,
+          selectedLayerId: copy.id,
+          activePresetId: 'custom',
+        },
+        { isEqual: areSnapshotsEqual }
+      );
+    });
+  }, []);
+
+  const handleMoveLayer = useCallback((layerId: string, direction: 'up' | 'down') => {
+    setHistory((prev) => {
+      const nextLayers = moveLayerInStack(prev.present.layers, layerId, direction);
+      if (nextLayers === prev.present.layers) return prev;
+      return pushHistoryState(
+        prev,
+        {
+          ...prev.present,
+          layers: nextLayers,
+          activePresetId: 'custom',
+        },
+        { isEqual: areSnapshotsEqual }
+      );
+    });
+  }, []);
+
+  const handleDeleteLayer = useCallback((layerId: string) => {
+    setHistory((prev) => {
+      if (prev.present.layers.length <= 1) return prev;
+      const idx = prev.present.layers.findIndex((l) => l.id === layerId);
+      if (idx === -1) return prev;
+      const nextLayers = prev.present.layers.filter((l) => l.id !== layerId);
+      const nextSelected =
+        prev.present.selectedLayerId === layerId
+          ? nextLayers[Math.max(0, idx - 1)].id
+          : prev.present.selectedLayerId;
+      return pushHistoryState(
+        prev,
+        {
+          ...prev.present,
+          layers: nextLayers,
+          selectedLayerId: nextSelected,
+          activePresetId: 'custom',
+        },
+        { isEqual: areSnapshotsEqual }
+      );
+    });
+  }, []);
+
+  const handleUploadFontFile = useCallback(async (file: File) => {
+    setFontUploadError(null);
+    try {
+      const fontRecord = await registerCustomFontFromFile(file);
+      setCustomFonts((prev) => [...prev, fontRecord]);
+      setHistory((prev) => {
+        const targetId = prev.present.selectedLayerId;
+        const targetLayer = prev.present.layers.find((l) => l.id === targetId);
+        if (!targetLayer || targetLayer.type !== 'text') return prev;
+        return pushHistoryState(
+          prev,
+          {
+            ...prev.present,
+            layers: prev.present.layers.map((l) =>
+              l.id === targetId && l.type === 'text'
+                ? { ...l, fontStyle: 'custom', customFontId: fontRecord.id }
+                : l
+            ),
+            activePresetId: 'custom',
+          },
+          { isEqual: areSnapshotsEqual }
+        );
+      });
+      setExportMessage(`已載入自訂字型「${fontRecord.name}」`);
+    } catch (err) {
+      setFontUploadError(err instanceof Error ? err.message : '字型載入失敗');
+    }
+  }, []);
+
+  const handleUpdateOutput = useCallback((patch: Partial<OutputSettings>) => {
+    const keys = Object.keys(patch);
+    const coalesceKey =
+      keys.length === 1 && CONTINUOUS_OUTPUT_KEYS.has(keys[0])
+        ? `output:${keys[0]}`
+        : undefined;
+
     setHistory((prev) =>
       pushHistoryState(
         prev,
         {
-          config: { ...prev.present.config, ...patch },
-          activePresetId: 'custom',
+          ...prev.present,
+          output: { ...prev.present.output, ...patch },
         },
         {
           coalesceKey,
@@ -138,45 +490,117 @@ export default function App() {
 
   const handleApplyPreset = useCallback((presetId: string) => {
     setHistory((prev) => {
-      let nextConfig = prev.present.config;
-      if (presetId === 'diagonal-stamp') {
-        nextConfig = {
-          ...prev.present.config,
-          mode: 'single',
-          position: 'center',
-          angle: -24,
-          opacity: 0.45,
-          fontSize: 48,
-          canvasPreset: 'auto',
-        };
-      } else if (presetId === 'tiled-grid') {
-        nextConfig = {
-          ...prev.present.config,
-          mode: 'tiled',
-          position: 'center',
-          angle: -28,
-          opacity: 0.25,
-          fontSize: 36,
-          spacing: 110,
-          canvasPreset: 'square',
-        };
-      } else if (presetId === 'minimal-corner') {
-        nextConfig = {
-          ...prev.present.config,
-          mode: 'single',
-          position: 'bottom-right',
-          margin: 48,
-          angle: 0,
-          opacity: 0.65,
-          fontSize: 32,
-          canvasPreset: 'landscape',
-        };
-      }
+      const targetId = prev.present.selectedLayerId;
+      let nextOutput = { ...prev.present.output };
+
+      const nextLayers = prev.present.layers.map((layer) => {
+        if (layer.id !== targetId) return layer;
+        if (presetId === 'diagonal-stamp') {
+          nextOutput = { ...nextOutput, canvasPreset: 'auto' };
+          return sanitizeLayerPatch(layer, {
+            mode: 'single',
+            position: 'center',
+            isFreePosition: false,
+            angle: -24,
+            opacity: 0.45,
+            ...(layer.type === 'text' ? { fontSize: 48 } : {}),
+          });
+        }
+        if (presetId === 'tiled-grid') {
+          nextOutput = { ...nextOutput, canvasPreset: 'square' };
+          return sanitizeLayerPatch(layer, {
+            mode: 'tiled',
+            position: 'center',
+            isFreePosition: false,
+            angle: -28,
+            opacity: 0.25,
+            spacing: 110,
+            ...(layer.type === 'text' ? { fontSize: 36 } : {}),
+          });
+        }
+        if (presetId === 'minimal-corner') {
+          nextOutput = { ...nextOutput, canvasPreset: 'landscape' };
+          return sanitizeLayerPatch(layer, {
+            mode: 'single',
+            position: 'bottom-right',
+            isFreePosition: false,
+            margin: 48,
+            angle: 0,
+            opacity: 0.65,
+            ...(layer.type === 'text' ? { fontSize: 32 } : {}),
+          });
+        }
+        return layer;
+      });
+
       return pushHistoryState(
         prev,
-        { config: nextConfig, activePresetId: presetId },
+        {
+          ...prev.present,
+          layers: nextLayers,
+          output: nextOutput,
+          activePresetId: presetId,
+        },
         { isEqual: areSnapshotsEqual }
       );
+    });
+  }, []);
+
+  const handleSaveStylePreset = useCallback(
+    (name: string) => {
+      const now = Date.now();
+      const preset: SavedStylePreset = {
+        id: `style-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        createdAt: now,
+        updatedAt: now,
+        layers: JSON.parse(JSON.stringify(layers)) as WatermarkLayer[],
+        output: { ...output },
+      };
+      setSavedPresets((prev) => {
+        const next = [preset, ...prev];
+        savePresets(next);
+        return next;
+      });
+      setExportMessage(`已儲存樣式「${name}」`);
+    },
+    [layers, output]
+  );
+
+  const handleApplySavedPreset = useCallback((preset: SavedStylePreset) => {
+    const clonedLayers = JSON.parse(JSON.stringify(preset.layers)) as WatermarkLayer[];
+    if (clonedLayers.length === 0) return;
+
+    setHistory((prev) =>
+      pushHistoryState(
+        prev,
+        {
+          layers: clonedLayers,
+          selectedLayerId: clonedLayers[0].id,
+          output: { ...DEFAULT_OUTPUT_SETTINGS, ...preset.output },
+          activePresetId: preset.id,
+        },
+        { isEqual: areSnapshotsEqual }
+      )
+    );
+    setExportMessage(`已套用樣式「${preset.name}」`);
+  }, []);
+
+  const handleRenameSavedPreset = useCallback((id: string, name: string) => {
+    setSavedPresets((prev) => {
+      const next = prev.map((p) =>
+        p.id === id ? { ...p, name, updatedAt: Date.now() } : p
+      );
+      savePresets(next);
+      return next;
+    });
+  }, []);
+
+  const handleDeleteSavedPreset = useCallback((id: string) => {
+    setSavedPresets((prev) => {
+      const next = prev.filter((p) => p.id !== id);
+      savePresets(next);
+      return next;
     });
   }, []);
 
@@ -202,6 +626,7 @@ export default function App() {
           url,
           width: img.naturalWidth || img.width,
           height: img.naturalHeight || img.height,
+          status: 'pending',
         });
       } catch {
         URL.revokeObjectURL(url);
@@ -215,8 +640,44 @@ export default function App() {
         return next;
       });
       setBackdrop('photo');
-      setExportMessage(`已載入 ${newPhotos.length} 張圖片，可調整浮水印後直接合成匯出`);
+      setComparisonMode('composite');
+      setExportMessage(`已載入 ${newPhotos.length} 張圖片至批次佇列`);
     }
+  }, []);
+
+  const handleMovePhoto = useCallback((index: number, direction: 'left' | 'right') => {
+    setPhotos((prev) => {
+      const targetIndex = direction === 'left' ? index - 1 : index + 1;
+      if (targetIndex < 0 || targetIndex >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      next.splice(targetIndex, 0, moved);
+      return next;
+    });
+    setActivePhotoIndex((curr) => {
+      const targetIndex = direction === 'left' ? index - 1 : index + 1;
+      if (curr === index) return targetIndex;
+      if (curr === targetIndex) return index;
+      return curr;
+    });
+  }, []);
+
+  const handleDeletePhoto = useCallback((index: number) => {
+    setPhotos((prev) => {
+      const target = prev[index];
+      if (target) URL.revokeObjectURL(target.url);
+      const next = prev.filter((_, idx) => idx !== index);
+      if (next.length === 0) {
+        setBackdrop((b) => (b === 'photo' ? 'checkerboard' : b));
+        setComparisonMode('composite');
+        setActivePhotoIndex(0);
+      } else {
+        setActivePhotoIndex((curr) =>
+          curr >= next.length ? next.length - 1 : curr > index ? curr - 1 : curr
+        );
+      }
+      return next;
+    });
   }, []);
 
   const handleClearPhotos = useCallback(() => {
@@ -225,6 +686,8 @@ export default function App() {
       return [];
     });
     setActivePhotoIndex(0);
+    setBatchProgress(null);
+    setComparisonMode('composite');
     setBackdrop((prev) => (prev === 'photo' ? 'checkerboard' : prev));
   }, []);
 
@@ -232,15 +695,24 @@ export default function App() {
     (nextBackdrop: PreviewBackdrop) => {
       setBackdrop(nextBackdrop);
       setHistory((prev) => {
-        const nextColor = resolveBackdropTextColor(
-          nextBackdrop,
-          prev.present.config.color,
-          hasCustomColor
-        );
-        if (nextColor === prev.present.config.color) return prev;
+        let changed = false;
+        const nextLayers = prev.present.layers.map((layer) => {
+          if (layer.type !== 'text') return layer;
+          const nextColor = resolveBackdropTextColor(
+            nextBackdrop,
+            layer.color,
+            hasCustomColor
+          );
+          if (nextColor !== layer.color) {
+            changed = true;
+            return { ...layer, color: nextColor };
+          }
+          return layer;
+        });
+        if (!changed) return prev;
         return replacePresentState(prev, {
           ...prev.present,
-          config: { ...prev.present.config, color: nextColor },
+          layers: nextLayers,
         });
       });
     },
@@ -249,11 +721,14 @@ export default function App() {
 
   const handleReset = useCallback(() => {
     setHasCustomColor(false);
+    const freshLayer = createDefaultTextLayer({ id: 'layer-text-default' });
     setHistory((prev) =>
       pushHistoryState(
         prev,
         {
-          config: DEFAULT_WATERMARK_CONFIG,
+          layers: [freshLayer],
+          selectedLayerId: freshLayer.id,
+          output: DEFAULT_OUTPUT_SETTINGS,
           activePresetId: 'diagonal-stamp',
         },
         { isEqual: areSnapshotsEqual }
@@ -266,14 +741,20 @@ export default function App() {
 
   const handleExport = useCallback(
     async (formatOverride?: ExportFormat) => {
-      const targetConfig = formatOverride ? { ...config, format: formatOverride } : config;
-      if (!validateWatermarkConfig(targetConfig).valid || isExporting) return;
+      const targetOutput = formatOverride ? { ...output, format: formatOverride } : output;
+      if (!validation.valid || isExporting) return;
       setIsExporting(true);
       setExportMessage(null);
 
       try {
-        const { blob, width, height } = await exportWatermarkBlob(targetConfig);
-        const filename = buildExportFilename(targetConfig.text, targetConfig.format);
+        const primaryText = layers.find((l) => l.type === 'text');
+        const label = primaryText?.type === 'text' ? primaryText.text : 'clearmark';
+        const { blob, width, height } = await exportWorkspaceBlob(
+          layers,
+          targetOutput,
+          customFonts
+        );
+        const filename = buildExportFilename(label, targetOutput.format);
         triggerDownload(blob, filename);
         setExportMessage(`已匯出 ${filename}（${width} × ${height} px）`);
       } catch {
@@ -282,7 +763,7 @@ export default function App() {
         setIsExporting(false);
       }
     },
-    [config, isExporting]
+    [customFonts, isExporting, layers, output, validation.valid]
   );
 
   const handleSelectFormatAndExport = useCallback(
@@ -292,7 +773,7 @@ export default function App() {
           prev,
           {
             ...prev.present,
-            config: { ...prev.present.config, format },
+            output: { ...prev.present.output, format },
           },
           { isEqual: areSnapshotsEqual }
         )
@@ -307,7 +788,11 @@ export default function App() {
   const handleCopyPng = useCallback(async (): Promise<boolean> => {
     if (!validation.valid) return false;
     try {
-      const { blob } = await exportWatermarkBlob({ ...config, format: 'png' });
+      const { blob } = await exportWorkspaceBlob(
+        layers,
+        { ...output, format: 'png' },
+        customFonts
+      );
       if (
         typeof navigator === 'undefined' ||
         !navigator.clipboard?.write ||
@@ -323,7 +808,7 @@ export default function App() {
       setExportMessage('無法寫入剪貼簿，請確認瀏覽器權限或改用下載');
       return false;
     }
-  }, [config, validation.valid]);
+  }, [customFonts, layers, output, validation.valid]);
 
   const handleExportComposite = useCallback(async () => {
     if (!validation.valid || photos.length === 0 || isExportingComposite) return;
@@ -333,27 +818,65 @@ export default function App() {
     try {
       if (photos.length === 1) {
         const photo = photos[0];
-        const { blob, width, height } = await exportCompositeBlob(photo, config);
-        const filename = buildCompositeFilename(photo.name, config.format);
+        setPhotos((prev) =>
+          prev.map((p, i) => (i === 0 ? { ...p, status: 'processing', error: undefined } : p))
+        );
+        const { blob, width, height } = await exportCompositeWorkspaceBlob(
+          photo,
+          layers,
+          output,
+          customFonts
+        );
+        const filename = buildCompositeFilename(photo.name, output.format);
         triggerDownload(blob, filename);
+        setPhotos((prev) =>
+          prev.map((p, i) => (i === 0 ? { ...p, status: 'success' } : p))
+        );
         setExportMessage(`已匯出合成圖 ${filename}（${width} × ${height} px）`);
       } else {
-        const zipBlob = await exportBatchCompositeZip(photos, config);
+        setPhotos((prev) =>
+          prev.map((p) => ({ ...p, status: 'pending', error: undefined }))
+        );
+        setBatchProgress({ completed: 0, total: photos.length });
+
+        const { zipBlob, successCount, failCount } = await exportBatchWorkspaceZip(
+          photos,
+          layers,
+          output,
+          customFonts,
+          (photoId, status, completedCount, totalCount, error) => {
+            setBatchProgress({ completed: completedCount, total: totalCount });
+            setPhotos((prev) =>
+              prev.map((p) => (p.id === photoId ? { ...p, status, error } : p))
+            );
+          }
+        );
+
         triggerDownload(zipBlob, `watermarked-photos-${photos.length}.zip`);
-        setExportMessage(`已完成批次合成，已下載 ${photos.length} 張圖片 ZIP 壓縮檔`);
+        setExportMessage(
+          failCount > 0
+            ? `批次完成：成功 ${successCount} 張、失敗 ${failCount} 張`
+            : `已完成全部 ${successCount} 張批次合成並下載 ZIP`
+        );
       }
     } catch {
       setExportMessage('合成匯出失敗，請重試。');
     } finally {
       setIsExportingComposite(false);
     }
-  }, [config, isExportingComposite, photos, validation.valid]);
+  }, [customFonts, isExportingComposite, layers, output, photos, validation.valid]);
 
   useEffect(() => {
     if (!exportMessage) return;
     const timer = window.setTimeout(() => setExportMessage(null), 4000);
     return () => window.clearTimeout(timer);
   }, [exportMessage]);
+
+  useEffect(() => {
+    if (!fontUploadError) return;
+    const timer = window.setTimeout(() => setFontUploadError(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [fontUploadError]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -394,7 +917,7 @@ export default function App() {
       <TopBar
         activePresetId={activePresetId}
         onApplyPreset={handleApplyPreset}
-        format={config.format}
+        format={output.format}
         canExport={validation.valid}
         isExporting={isExporting}
         onSelectFormatAndExport={handleSelectFormatAndExport}
@@ -403,31 +926,61 @@ export default function App() {
 
       <div className="flex-1 flex flex-col lg:flex-row min-h-0">
         <ControlPanel
-          config={config}
+          layers={layers}
+          selectedLayerId={selectedLayerId}
+          output={output}
+          customFonts={customFonts}
+          savedPresets={savedPresets}
           activePresetId={activePresetId}
           isPhotoBackdropActive={backdrop === 'photo' && photos.length > 0}
+          estimatedFileSize={estimatedFileSize}
           validationError={validation.error}
-          onChange={handleConfigChange}
+          fontUploadError={fontUploadError}
+          onSelectLayer={handleSelectLayer}
+          onUpdateLayer={handleUpdateLayer}
+          onAddTextLayer={handleAddTextLayer}
+          onAddLogoFile={(file) => void handleAddLogoFile(file)}
+          onReplaceLogoFile={(id, file) => void handleReplaceLogoFile(id, file)}
+          onAddQrLayer={handleAddQrLayer}
+          onDuplicateLayer={handleDuplicateLayer}
+          onMoveLayer={handleMoveLayer}
+          onDeleteLayer={handleDeleteLayer}
+          onUploadFontFile={(file) => void handleUploadFontFile(file)}
+          onUpdateOutput={handleUpdateOutput}
           onApplyPreset={handleApplyPreset}
+          onSaveStylePreset={handleSaveStylePreset}
+          onApplySavedPreset={handleApplySavedPreset}
+          onRenameSavedPreset={handleRenameSavedPreset}
+          onDeleteSavedPreset={handleDeleteSavedPreset}
         />
 
         <PreviewStage
-          config={config}
+          layers={layers}
+          selectedLayerId={selectedLayerId}
+          output={output}
+          customFonts={customFonts}
           dimensions={dimensions}
           backdrop={backdrop}
           photos={photos}
           activePhotoIndex={activePhotoIndex}
+          comparisonMode={comparisonMode}
           isExportingComposite={isExportingComposite}
+          batchProgress={batchProgress}
           exportMessage={exportMessage}
           canUndo={canUndo}
           canRedo={canRedo}
           onUndo={handleUndo}
           onRedo={handleRedo}
           onBackdropChange={handleBackdropChange}
+          onComparisonModeChange={setComparisonMode}
           onAddPhotos={(files) => void handleAddPhotos(files)}
           onSelectPhotoIndex={setActivePhotoIndex}
+          onMovePhoto={handleMovePhoto}
+          onDeletePhoto={handleDeletePhoto}
           onClearPhotos={handleClearPhotos}
           onDimensionsChange={setDimensions}
+          onSelectLayer={handleSelectLayer}
+          onUpdateLayer={handleUpdateLayer}
           onCopyPng={handleCopyPng}
           onExportComposite={() => void handleExportComposite()}
           onReset={handleReset}
