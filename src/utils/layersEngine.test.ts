@@ -2,15 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_OUTPUT_SETTINGS,
+  DEFAULT_SHORTCUTS,
   computeAspectLockedDimension,
   computeImageLayerDimensions,
   createDefaultTextLayer,
   createImageLayer,
   createQrLayer,
   duplicateLayer,
+  estimateOutputFileSize,
   formatBytes,
+  formatShortcutBinding,
   hitTestCornerHandle,
   hitTestRotatedBox,
+  matchesShortcut,
   moveLayerInStack,
   parseNumericInput,
   resolveOutputDimensions,
@@ -18,6 +22,7 @@ import {
   validateLayers,
 } from './layersEngine';
 import { resolveLayerFontString } from './fontLoader';
+import { clearQrMatrixCache, getCachedQrMatrix, getQrMatrixCacheSize } from './canvasDrawCore';
 
 test('layer creation and validation handle text, image logo, and qr layers', () => {
   const textLayer = createDefaultTextLayer({ text: '' });
@@ -123,3 +128,78 @@ test('parseNumericInput parses, clamps, and handles decimal steps and invalid va
   assert.equal(parseNumericInput('', 0, 100), null);
   assert.equal(parseNumericInput('abc', 0, 100), null);
 });
+
+test('estimateOutputFileSize scales plausibly with format, quality, dimensions, and composite mode', () => {
+  const layer = createDefaultTextLayer();
+  const pngAsset = estimateOutputFileSize({
+    width: 1024,
+    height: 1024,
+    format: 'png',
+    quality: 0.92,
+    layers: [layer],
+    isComposite: false,
+  });
+  const jpgLow = estimateOutputFileSize({
+    width: 1024,
+    height: 1024,
+    format: 'jpg',
+    quality: 0.4,
+    layers: [layer],
+    isComposite: true,
+  });
+  const jpgHigh = estimateOutputFileSize({
+    width: 1024,
+    height: 1024,
+    format: 'jpg',
+    quality: 0.95,
+    layers: [layer],
+    isComposite: true,
+  });
+  const webpHigh = estimateOutputFileSize({
+    width: 1024,
+    height: 1024,
+    format: 'webp',
+    quality: 0.95,
+    layers: [layer],
+    isComposite: true,
+  });
+
+  assert.ok(pngAsset > 2048);
+  assert.ok(jpgHigh > jpgLow);
+  assert.ok(webpHigh < jpgHigh);
+});
+
+test('getCachedQrMatrix caches repeated QR content matrices cleanly', () => {
+  clearQrMatrixCache();
+  const first = getCachedQrMatrix('https://clearmark.app');
+  const second = getCachedQrMatrix('https://clearmark.app');
+  assert.ok(first);
+  assert.equal(first, second);
+  assert.equal(getQrMatrixCacheSize(), 1);
+});
+
+test('matchesShortcut and formatShortcutBinding handle modifiers accurately', () => {
+  assert.equal(
+    matchesShortcut(
+      { key: 'z', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false },
+      DEFAULT_SHORTCUTS.undo
+    ),
+    true
+  );
+  assert.equal(
+    matchesShortcut(
+      { key: 'Z', ctrlKey: true, metaKey: false, shiftKey: true, altKey: false },
+      DEFAULT_SHORTCUTS.redo
+    ),
+    true
+  );
+  assert.equal(
+    matchesShortcut(
+      { key: 'z', ctrlKey: false, metaKey: false, shiftKey: false, altKey: false },
+      DEFAULT_SHORTCUTS.undo
+    ),
+    false
+  );
+  assert.equal(formatShortcutBinding(DEFAULT_SHORTCUTS.undo), 'Ctrl/⌘ + Z');
+});
+

@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ControlPanel } from './components/ControlPanel';
 import { PreviewStage } from './components/PreviewStage';
+import { PWAUpdateBanner } from './components/PWAStatusControls';
 import { TopBar } from './components/TopBar';
 import {
   UploadedPhoto,
+  clearStaleImageCache,
+  createPhotoThumbnailUrl,
+  evictCachedImage,
   exportBatchWorkspaceZip,
   exportCompositeWorkspaceBlob,
   exportWorkspaceBlob,
@@ -24,13 +28,19 @@ import {
   ComparisonMode,
   CustomFontRecord,
   DEFAULT_OUTPUT_SETTINGS,
+  DEFAULT_SHORTCUTS,
   OutputSettings,
   SavedStylePreset,
+  ShortcutActionId,
+  ShortcutBinding,
+  ShortcutMap,
   WatermarkLayer,
   createDefaultTextLayer,
   createImageLayer,
   createQrLayer,
   duplicateLayer,
+  estimateOutputFileSize,
+  matchesShortcut,
   moveLayerInStack,
   sanitizeLayerPatch,
   validateLayers,
@@ -38,8 +48,12 @@ import {
 import {
   loadAutoSavedWorkspace,
   loadSavedPresets,
+  loadShortcuts,
+  parseWorkspaceBackup,
   saveAutoSavedWorkspace,
   savePresets,
+  saveShortcuts,
+  serializeWorkspaceBackup,
 } from './utils/storage';
 import {
   ExportFormat,
@@ -48,6 +62,8 @@ import {
   buildExportFilename,
   resolveBackdropTextColor,
 } from './utils/watermarkEngine';
+
+const ShortcutsModal = lazy(() => import('./components/ShortcutsModal'));
 
 interface WorkspaceSnapshot {
   layers: WatermarkLayer[];
@@ -134,6 +150,14 @@ function triggerDownload(blob: Blob, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function revokePhotoUrls(photo: UploadedPhoto): void {
+  URL.revokeObjectURL(photo.url);
+  if (photo.thumbUrl && photo.thumbUrl !== photo.url) {
+    URL.revokeObjectURL(photo.thumbUrl);
+  }
+  evictCachedImage(photo.url);
+}
+
 export default function App() {
   const initialState = useMemo(() => createInitialSnapshot(), []);
 
@@ -149,6 +173,8 @@ export default function App() {
   const [savedPresets, setSavedPresets] = useState<SavedStylePreset[]>(() =>
     loadSavedPresets()
   );
+  const [shortcuts, setShortcuts] = useState<ShortcutMap>(() => loadShortcuts());
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
 
   const [photos, setPhotos] = useState<UploadedPhoto[]>([]);
   const [activePhotoIndex, setActivePhotoIndex] = useState(0);
@@ -158,7 +184,10 @@ export default function App() {
     height: 360,
   });
 
-  const [estimatedFileSize, setEstimatedFileSize] = useState<number | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving'>('saved');
+
   const [isExporting, setIsExporting] = useState(false);
   const [isExportingComposite, setIsExportingComposite] = useState(false);
   const [batchProgress, setBatchProgress] = useState<{
@@ -169,7 +198,19 @@ export default function App() {
   const [fontUploadError, setFontUploadError] = useState<string | null>(null);
   const [hasCustomColor, setHasCustomColor] = useState(false);
 
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const photosRef = useRef<UploadedPhoto[]>(photos);
+  photosRef.current = photos;
+
   const validation = useMemo(() => validateLayers(layers), [layers]);
+
+  // Revoke any remaining Object URLs on full unmount
+  useEffect(() => {
+    return () => {
+      batchAbortRef.current?.abort();
+      photosRef.current.forEach(revokePhotoUrls);
+    };
+  }, []);
 
   // Restore any persisted custom fonts into document.fonts on mount
   useEffect(() => {
@@ -178,8 +219,9 @@ export default function App() {
     }
   }, [customFonts]);
 
-  // Auto-save current editing workspace to localStorage
+  // Auto-save current editing workspace to localStorage with clear save status indicator
   useEffect(() => {
+    setSaveStatus('saving');
     const timer = window.setTimeout(() => {
       saveAutoSavedWorkspace({
         layers,
@@ -190,37 +232,33 @@ export default function App() {
         customFonts,
         savedAt: Date.now(),
       });
+      setSaveStatus('saved');
     }, 320);
     return () => window.clearTimeout(timer);
   }, [layers, selectedLayerId, activePresetId, backdrop, output, customFonts]);
 
-  // Estimate output file size whenever layers, output settings, or active photo change
-  useEffect(() => {
-    if (!validation.valid) {
-      setEstimatedFileSize(null);
-      return;
-    }
-
-    let cancelled = false;
-    const timer = window.setTimeout(async () => {
-      try {
-        const activePhoto = backdrop === 'photo' ? photos[activePhotoIndex] : undefined;
-        const result = activePhoto
-          ? await exportCompositeWorkspaceBlob(activePhoto, layers, output, customFonts)
-          : await exportWorkspaceBlob(layers, output, customFonts);
-        if (!cancelled) {
-          setEstimatedFileSize(result.blob.size);
-        }
-      } catch {
-        if (!cancelled) setEstimatedFileSize(null);
-      }
-    }, 320);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [layers, output, customFonts, backdrop, photos, activePhotoIndex, validation.valid]);
+  // P0: Instant mathematical file size estimation — eliminates full-canvas Blob generation per slider tick
+  const estimatedFileSize = useMemo(() => {
+    if (!validation.valid) return null;
+    const isComposite = backdrop === 'photo' && photos.length > 0;
+    return estimateOutputFileSize({
+      width: dimensions.width,
+      height: dimensions.height,
+      format: output.format,
+      quality: output.quality,
+      layers,
+      isComposite,
+    });
+  }, [
+    validation.valid,
+    backdrop,
+    photos.length,
+    dimensions.width,
+    dimensions.height,
+    output.format,
+    output.quality,
+    layers,
+  ]);
 
   const handleSelectLayer = useCallback((layerId: string) => {
     setHistory((prev) => {
@@ -604,6 +642,53 @@ export default function App() {
     });
   }, []);
 
+  const handleExportWorkspaceJson = useCallback(() => {
+    const json = serializeWorkspaceBackup({
+      layers,
+      selectedLayerId,
+      activePresetId,
+      backdrop,
+      output,
+      customFonts,
+      savedPresets,
+    });
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const filename = `clearmark-workspace-${dateStamp}.json`;
+    triggerDownload(new Blob([json], { type: 'application/json' }), filename);
+    setExportMessage(`已匯出專案備份 ${filename}`);
+  }, [activePresetId, backdrop, customFonts, layers, output, savedPresets, selectedLayerId]);
+
+  const handleImportWorkspaceJson = useCallback(async (file: File) => {
+    try {
+      const raw = await file.text();
+      const restored = parseWorkspaceBackup(raw);
+      if (restored.customFonts.length > 0) {
+        setCustomFonts(restored.customFonts);
+        await restoreCustomFonts(restored.customFonts);
+      }
+      if (restored.savedPresets.length > 0) {
+        setSavedPresets(restored.savedPresets);
+        savePresets(restored.savedPresets);
+      }
+      setBackdrop(restored.backdrop);
+      setHistory((prev) =>
+        pushHistoryState(
+          prev,
+          {
+            layers: restored.layers,
+            selectedLayerId: restored.selectedLayerId,
+            output: restored.output,
+            activePresetId: restored.activePresetId,
+          },
+          { isEqual: areSnapshotsEqual }
+        )
+      );
+      setExportMessage(`已成功還原專案備份（${restored.layers.length} 個圖層）`);
+    } catch (err) {
+      setExportMessage(err instanceof Error ? err.message : '專案檔案匯入失敗');
+    }
+  }, []);
+
   const handleUndo = useCallback(() => {
     setHistory((prev) => undoHistoryState(prev));
   }, []);
@@ -620,10 +705,12 @@ export default function App() {
       const url = URL.createObjectURL(file);
       try {
         const img = await loadImageElement(url);
+        const thumbUrl = await createPhotoThumbnailUrl(img, url);
         newPhotos.push({
           id: `${file.name}-${file.size}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           name: file.name,
           url,
+          thumbUrl,
           width: img.naturalWidth || img.width,
           height: img.naturalHeight || img.height,
           status: 'pending',
@@ -665,7 +752,7 @@ export default function App() {
   const handleDeletePhoto = useCallback((index: number) => {
     setPhotos((prev) => {
       const target = prev[index];
-      if (target) URL.revokeObjectURL(target.url);
+      if (target) revokePhotoUrls(target);
       const next = prev.filter((_, idx) => idx !== index);
       if (next.length === 0) {
         setBackdrop((b) => (b === 'photo' ? 'checkerboard' : b));
@@ -682,7 +769,7 @@ export default function App() {
 
   const handleClearPhotos = useCallback(() => {
     setPhotos((prev) => {
-      prev.forEach((p) => URL.revokeObjectURL(p.url));
+      prev.forEach(revokePhotoUrls);
       return [];
     });
     setActivePhotoIndex(0);
@@ -719,6 +806,11 @@ export default function App() {
     [hasCustomColor]
   );
 
+  const handleResetView = useCallback(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, []);
+
   const handleReset = useCallback(() => {
     setHasCustomColor(false);
     const freshLayer = createDefaultTextLayer({ id: 'layer-text-default' });
@@ -735,9 +827,10 @@ export default function App() {
       )
     );
     handleClearPhotos();
+    handleResetView();
     setBackdrop('checkerboard');
     setExportMessage(null);
-  }, [handleClearPhotos]);
+  }, [handleClearPhotos, handleResetView]);
 
   const handleExport = useCallback(
     async (formatOverride?: ExportFormat) => {
@@ -810,10 +903,17 @@ export default function App() {
     }
   }, [customFonts, layers, output, validation.valid]);
 
+  const handleCancelBatch = useCallback(() => {
+    batchAbortRef.current?.abort();
+  }, []);
+
   const handleExportComposite = useCallback(async () => {
     if (!validation.valid || photos.length === 0 || isExportingComposite) return;
     setIsExportingComposite(true);
     setExportMessage(null);
+
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
 
     try {
       if (photos.length === 1) {
@@ -849,7 +949,8 @@ export default function App() {
             setPhotos((prev) =>
               prev.map((p) => (p.id === photoId ? { ...p, status, error } : p))
             );
-          }
+          },
+          controller.signal
         );
 
         triggerDownload(zipBlob, `watermarked-photos-${photos.length}.zip`);
@@ -859,12 +960,42 @@ export default function App() {
             : `已完成全部 ${successCount} 張批次合成並下載 ZIP`
         );
       }
-    } catch {
-      setExportMessage('合成匯出失敗，請重試。');
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setExportMessage('已取消批次處理');
+      } else {
+        setExportMessage('合成匯出失敗，請重試。');
+      }
     } finally {
+      batchAbortRef.current = null;
       setIsExportingComposite(false);
+      // Release stale non-active image cache entries after large batch exports (P1)
+      const keepUrls = new Set<string>();
+      const currentActive = photosRef.current[activePhotoIndex];
+      if (currentActive) keepUrls.add(currentActive.url);
+      for (const l of layers) {
+        if (l.type === 'image' && l.imageDataUrl) keepUrls.add(l.imageDataUrl);
+      }
+      clearStaleImageCache(keepUrls);
     }
-  }, [customFonts, isExportingComposite, layers, output, photos, validation.valid]);
+  }, [activePhotoIndex, customFonts, isExportingComposite, layers, output, photos, validation.valid]);
+
+  const handleUpdateShortcut = useCallback(
+    (action: ShortcutActionId, binding: ShortcutBinding) => {
+      setShortcuts((prev) => {
+        const next = { ...prev, [action]: binding };
+        saveShortcuts(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleResetShortcuts = useCallback(() => {
+    const fresh = { ...DEFAULT_SHORTCUTS };
+    setShortcuts(fresh);
+    saveShortcuts(fresh);
+  }, []);
 
   useEffect(() => {
     if (!exportMessage) return;
@@ -878,8 +1009,11 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [fontUploadError]);
 
+  // Global customizable keyboard & accessibility shortcut handler
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (shortcutsModalOpen) return;
+
       const target = event.target as HTMLElement | null;
       const isTextInput =
         target &&
@@ -891,26 +1025,134 @@ export default function App() {
           target.isContentEditable);
       if (isTextInput) return;
 
-      const isMod = event.metaKey || event.ctrlKey;
-      if (!isMod || event.altKey) return;
+      const ev = {
+        key: event.key,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        shiftKey: event.shiftKey,
+        altKey: event.altKey,
+      };
 
-      const key = event.key.toLowerCase();
-      if (key === 'z' && !event.shiftKey) {
+      // Also support standard Ctrl+Y redo alongside customizable redo
+      if (
+        matchesShortcut(ev, shortcuts.redo) ||
+        ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'y')
+      ) {
+        if (canRedo) {
+          event.preventDefault();
+          handleRedo();
+        }
+        return;
+      }
+
+      if (matchesShortcut(ev, shortcuts.undo)) {
         if (canUndo) {
           event.preventDefault();
           handleUndo();
         }
-      } else if ((key === 'z' && event.shiftKey) || (key === 'y' && !event.shiftKey)) {
-        if (canRedo) {
+        return;
+      }
+
+      if (matchesShortcut(ev, shortcuts.duplicateLayer)) {
+        event.preventDefault();
+        handleDuplicateLayer(selectedLayerId);
+        return;
+      }
+
+      if (matchesShortcut(ev, shortcuts.deleteLayer)) {
+        if (layers.length > 1) {
           event.preventDefault();
-          handleRedo();
+          handleDeleteLayer(selectedLayerId);
+        }
+        return;
+      }
+
+      if (matchesShortcut(ev, shortcuts.toggleLock)) {
+        const layer = layers.find((l) => l.id === selectedLayerId);
+        if (layer) {
+          event.preventDefault();
+          handleUpdateLayer(selectedLayerId, { locked: !layer.locked });
+        }
+        return;
+      }
+
+      if (matchesShortcut(ev, shortcuts.toggleVisible)) {
+        const layer = layers.find((l) => l.id === selectedLayerId);
+        if (layer) {
+          event.preventDefault();
+          handleUpdateLayer(selectedLayerId, { visible: !layer.visible });
+        }
+        return;
+      }
+
+      if (matchesShortcut(ev, shortcuts.zoomIn)) {
+        event.preventDefault();
+        setZoom((z) => Number(Math.min(3, z + 0.25).toFixed(2)));
+        return;
+      }
+
+      if (matchesShortcut(ev, shortcuts.zoomOut)) {
+        event.preventDefault();
+        setZoom((z) => Number(Math.max(0.25, z - 0.25).toFixed(2)));
+        return;
+      }
+
+      if (matchesShortcut(ev, shortcuts.zoomReset)) {
+        event.preventDefault();
+        handleResetView();
+        return;
+      }
+
+      if (matchesShortcut(ev, shortcuts.exportAsset)) {
+        event.preventDefault();
+        void handleExport();
+        return;
+      }
+
+      // Keyboard nudge (supports Shift+Arrow for 5% steps, default 1% steps)
+      const nudgeStep = event.shiftKey ? 0.05 : 0.01;
+      const evNoShift = { ...ev, shiftKey: false };
+      let dx = 0;
+      let dy = 0;
+      if (matchesShortcut(ev, shortcuts.nudgeLeft) || matchesShortcut(evNoShift, shortcuts.nudgeLeft)) dx = -nudgeStep;
+      else if (matchesShortcut(ev, shortcuts.nudgeRight) || matchesShortcut(evNoShift, shortcuts.nudgeRight)) dx = nudgeStep;
+      else if (matchesShortcut(ev, shortcuts.nudgeUp) || matchesShortcut(evNoShift, shortcuts.nudgeUp)) dy = -nudgeStep;
+      else if (matchesShortcut(ev, shortcuts.nudgeDown) || matchesShortcut(evNoShift, shortcuts.nudgeDown)) dy = nudgeStep;
+
+      if (dx !== 0 || dy !== 0) {
+        const activeLayer = layers.find((l) => l.id === selectedLayerId);
+        if (activeLayer && !activeLayer.locked && activeLayer.mode === 'single') {
+          event.preventDefault();
+          handleUpdateLayer(
+            selectedLayerId,
+            {
+              isFreePosition: true,
+              xNorm: Number(Math.min(0.98, Math.max(0.02, activeLayer.xNorm + dx)).toFixed(4)),
+              yNorm: Number(Math.min(0.98, Math.max(0.02, activeLayer.yNorm + dy)).toFixed(4)),
+            },
+            `nudge:${selectedLayerId}`
+          );
         }
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [canUndo, canRedo, handleUndo, handleRedo]);
+  }, [
+    canRedo,
+    canUndo,
+    handleDeleteLayer,
+    handleDuplicateLayer,
+    handleExport,
+    handleRedo,
+    handleResetView,
+    handleUndo,
+    handleUpdateLayer,
+    layers,
+    selectedLayerId,
+    shortcuts,
+    shortcutsModalOpen,
+  ]);
 
   return (
     <div className="min-h-screen lg:h-screen flex flex-col bg-[#F6F7F9] text-slate-900">
@@ -922,6 +1164,7 @@ export default function App() {
         isExporting={isExporting}
         onSelectFormatAndExport={handleSelectFormatAndExport}
         onExport={() => void handleExport()}
+        onOpenShortcuts={() => setShortcutsModalOpen(true)}
       />
 
       <div className="flex-1 flex flex-col lg:flex-row min-h-0">
@@ -952,6 +1195,8 @@ export default function App() {
           onApplySavedPreset={handleApplySavedPreset}
           onRenameSavedPreset={handleRenameSavedPreset}
           onDeleteSavedPreset={handleDeleteSavedPreset}
+          onExportWorkspaceJson={handleExportWorkspaceJson}
+          onImportWorkspaceJson={(file) => void handleImportWorkspaceJson(file)}
         />
 
         <PreviewStage
@@ -967,10 +1212,16 @@ export default function App() {
           isExportingComposite={isExportingComposite}
           batchProgress={batchProgress}
           exportMessage={exportMessage}
+          saveStatus={saveStatus}
+          zoom={zoom}
+          pan={pan}
           canUndo={canUndo}
           canRedo={canRedo}
           onUndo={handleUndo}
           onRedo={handleRedo}
+          onZoomChange={setZoom}
+          onPanChange={setPan}
+          onResetView={handleResetView}
           onBackdropChange={handleBackdropChange}
           onComparisonModeChange={setComparisonMode}
           onAddPhotos={(files) => void handleAddPhotos(files)}
@@ -983,9 +1234,24 @@ export default function App() {
           onUpdateLayer={handleUpdateLayer}
           onCopyPng={handleCopyPng}
           onExportComposite={() => void handleExportComposite()}
+          onCancelBatch={handleCancelBatch}
           onReset={handleReset}
         />
       </div>
+
+      {shortcutsModalOpen && (
+        <Suspense fallback={null}>
+          <ShortcutsModal
+            isOpen={shortcutsModalOpen}
+            shortcuts={shortcuts}
+            onUpdateShortcut={handleUpdateShortcut}
+            onResetShortcuts={handleResetShortcuts}
+            onClose={() => setShortcutsModalOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      <PWAUpdateBanner />
     </div>
   );
 }

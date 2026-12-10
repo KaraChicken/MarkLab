@@ -447,3 +447,172 @@ export function sanitizeLayerPatch(
   }
   return next;
 }
+
+/**
+ * Fast, allocation-free mathematical estimator for output file size (P0).
+ * Eliminates expensive live full-canvas Blob encoding on every slider tweak.
+ */
+export function estimateOutputFileSize(params: {
+  width: number;
+  height: number;
+  format: ExportFormat;
+  quality: number;
+  layers: WatermarkLayer[];
+  isComposite: boolean;
+}): number {
+  const width = Math.max(64, Math.round(params.width));
+  const height = Math.max(64, Math.round(params.height));
+  const pixels = width * height;
+  const activeLayers = params.layers.filter((l) => l.visible && isLayerContentValid(l));
+
+  let activeCoverageRatio = 0;
+  let contentWeight = 0;
+
+  for (const layer of activeLayers) {
+    const modeFactor = layer.mode === 'tiled' ? 0.34 : 0.08;
+    if (layer.type === 'text') {
+      const charFactor = Math.min(2.2, Math.max(0.4, layer.text.length / 18));
+      activeCoverageRatio += modeFactor * charFactor * (layer.fontSize / 48);
+      contentWeight += 1 + (layer.strokeWidth > 0 ? 0.25 : 0) + (layer.shadowEnabled ? 0.2 : 0);
+    } else if (layer.type === 'image') {
+      const imgArea = layer.size * layer.size * (layer.naturalHeight / Math.max(1, layer.naturalWidth));
+      activeCoverageRatio += layer.mode === 'tiled' ? 0.38 : Math.min(0.45, imgArea / pixels);
+      contentWeight += 2.2;
+    } else {
+      const qrArea = layer.size * layer.size;
+      activeCoverageRatio += layer.mode === 'tiled' ? 0.42 : Math.min(0.45, qrArea / pixels);
+      contentWeight += 1.6;
+    }
+  }
+
+  const clampedCoverage = Math.min(0.95, Math.max(0.03, activeCoverageRatio));
+  const q = clampQuality(params.quality);
+  const qCurve = 0.055 + Math.pow(q, 1.75) * 0.42;
+
+  if (params.format === 'png') {
+    if (params.isComposite) {
+      return Math.max(4096, Math.round(pixels * (0.92 + contentWeight * 0.03)));
+    }
+    const nonEmptyPixels = pixels * clampedCoverage;
+    return Math.max(2048, Math.round(3200 + nonEmptyPixels * (0.95 + contentWeight * 0.12)));
+  }
+
+  if (params.format === 'jpg') {
+    const baseBpp = params.isComposite ? qCurve : qCurve * (0.28 + clampedCoverage * 0.35);
+    return Math.max(1536, Math.round(1800 + pixels * baseBpp));
+  }
+
+  // WebP compresses roughly 28% smaller than JPEG/PNG at equivalent fidelity
+  const webpFactor = params.isComposite ? qCurve * 0.72 : qCurve * (0.2 + clampedCoverage * 0.28);
+  return Math.max(1280, Math.round(1400 + pixels * webpFactor));
+}
+
+export type ShortcutActionId =
+  | 'undo'
+  | 'redo'
+  | 'duplicateLayer'
+  | 'deleteLayer'
+  | 'toggleLock'
+  | 'toggleVisible'
+  | 'zoomIn'
+  | 'zoomOut'
+  | 'zoomReset'
+  | 'exportAsset'
+  | 'nudgeLeft'
+  | 'nudgeRight'
+  | 'nudgeUp'
+  | 'nudgeDown';
+
+export interface ShortcutBinding {
+  key: string;
+  mod?: boolean;
+  shift?: boolean;
+  alt?: boolean;
+}
+
+export type ShortcutMap = Record<ShortcutActionId, ShortcutBinding>;
+
+export const DEFAULT_SHORTCUTS: ShortcutMap = {
+  undo: { key: 'z', mod: true },
+  redo: { key: 'z', mod: true, shift: true },
+  duplicateLayer: { key: 'd', mod: true },
+  deleteLayer: { key: 'Delete' },
+  toggleLock: { key: 'l', mod: true },
+  toggleVisible: { key: 'h', mod: true },
+  zoomIn: { key: '=' },
+  zoomOut: { key: '-' },
+  zoomReset: { key: '0' },
+  exportAsset: { key: 's', mod: true },
+  nudgeLeft: { key: 'ArrowLeft' },
+  nudgeRight: { key: 'ArrowRight' },
+  nudgeUp: { key: 'ArrowUp' },
+  nudgeDown: { key: 'ArrowDown' },
+};
+
+export const SHORTCUT_LABELS: Record<ShortcutActionId, string> = {
+  undo: '撤銷上一步',
+  redo: '重做操作',
+  duplicateLayer: '複製選取圖層',
+  deleteLayer: '刪除選取圖層',
+  toggleLock: '鎖定／解鎖圖層',
+  toggleVisible: '顯示／隱藏圖層',
+  zoomIn: '畫布放大',
+  zoomOut: '畫布縮小',
+  zoomReset: '畫布重設縮放',
+  exportAsset: '匯出目前浮水印素材',
+  nudgeLeft: '選取圖層左移',
+  nudgeRight: '選取圖層右移',
+  nudgeUp: '選取圖層上移',
+  nudgeDown: '選取圖層下移',
+};
+
+export function normalizeShortcutKey(rawKey: string): string {
+  if (rawKey === ' ') return 'Space';
+  if (rawKey === '+') return '=';
+  return rawKey.length === 1 ? rawKey.toLowerCase() : rawKey;
+}
+
+export function matchesShortcut(
+  eventLike: {
+    key: string;
+    ctrlKey: boolean;
+    metaKey: boolean;
+    shiftKey: boolean;
+    altKey: boolean;
+  },
+  binding: ShortcutBinding
+): boolean {
+  const pressedKey = normalizeShortcutKey(eventLike.key);
+  const targetKey = normalizeShortcutKey(binding.key);
+  if (pressedKey !== targetKey) return false;
+
+  const isMod = eventLike.ctrlKey || eventLike.metaKey;
+  if (Boolean(binding.mod) !== isMod) return false;
+  if (Boolean(binding.shift) !== eventLike.shiftKey) return false;
+  if (Boolean(binding.alt) !== eventLike.altKey) return false;
+  return true;
+}
+
+export function formatShortcutBinding(binding: ShortcutBinding): string {
+  const parts: string[] = [];
+  if (binding.mod) parts.push('Ctrl/⌘');
+  if (binding.alt) parts.push('Alt');
+  if (binding.shift) parts.push('Shift');
+
+  const keyDisplayMap: Record<string, string> = {
+    ArrowLeft: '←',
+    ArrowRight: '→',
+    ArrowUp: '↑',
+    ArrowDown: '↓',
+    Delete: 'Del',
+    Backspace: 'Backspace',
+    '=': '+',
+    '-': '-',
+  };
+  const label =
+    keyDisplayMap[binding.key] ??
+    (binding.key.length === 1 ? binding.key.toUpperCase() : binding.key);
+  parts.push(label);
+  return parts.join(' + ');
+}
+

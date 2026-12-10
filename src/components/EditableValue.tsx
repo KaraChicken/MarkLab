@@ -32,6 +32,10 @@ export function EditableValue({
   const [draft, setDraft] = useState(String(value));
   const inputRef = useRef<HTMLInputElement | null>(null);
 
+  const isCompact = className.includes('text-xs');
+  const heightClass = isCompact ? 'h-6' : 'h-7';
+  const boxWidthClass = displayText ? 'min-w-[4.75rem]' : 'w-[4.75rem]';
+
   useEffect(() => {
     if (!editing) {
       setDraft(String(value));
@@ -40,7 +44,7 @@ export function EditableValue({
 
   useEffect(() => {
     if (editing && inputRef.current) {
-      inputRef.current.focus();
+      inputRef.current.focus({ preventScroll: true });
       inputRef.current.select();
     }
   }, [editing]);
@@ -70,7 +74,10 @@ export function EditableValue({
 
   if (disabled) {
     return (
-      <span data-testid={testId} className={className}>
+      <span
+        data-testid={testId}
+        className={`${className} inline-flex items-center justify-end ${heightClass} ${boxWidthClass} shrink-0 whitespace-nowrap`}
+      >
         {displayText ?? `${value}${unit}`}
       </span>
     );
@@ -78,7 +85,9 @@ export function EditableValue({
 
   if (editing) {
     return (
-      <span className="inline-flex items-center gap-1">
+      <span
+        className={`inline-flex items-center justify-end gap-1 ${heightClass} ${boxWidthClass} shrink-0`}
+      >
         <input
           ref={inputRef}
           type="text"
@@ -88,28 +97,38 @@ export function EditableValue({
           onChange={(e) => setDraft(e.target.value)}
           onBlur={commitAndClose}
           onKeyDown={handleKeyDown}
-          className="w-14 rounded border border-brand bg-white px-1.5 py-0.5 text-right text-xs font-semibold text-slate-900 font-mono-tabular focus:outline-none focus:ring-2 focus:ring-brand-ring"
+          className={`${heightClass} w-12 rounded border border-brand bg-white px-1.5 py-0 text-right ${
+            isCompact ? 'text-xs' : 'text-sm'
+          } font-semibold text-slate-900 font-mono-tabular leading-none focus:outline-none focus:ring-2 focus:ring-brand-ring`}
         />
         {unit && (
-          <span className="text-xs font-medium text-slate-500 font-mono-tabular">{unit.trim()}</span>
+          <span
+            className={`${
+              isCompact ? 'text-xs' : 'text-sm'
+            } font-medium text-slate-500 font-mono-tabular leading-none shrink-0`}
+          >
+            {unit.trim()}
+          </span>
         )}
       </span>
     );
   }
 
   return (
-    <button
-      type="button"
-      data-testid={testId}
-      onClick={() => {
-        setDraft(String(value));
-        setEditing(true);
-      }}
-      title="點擊自訂數值"
-      aria-label={`${ariaLabel}目前為 ${displayText ?? `${value}${unit}`}，點擊可自訂數值`}
-      className={`${className} rounded px-1 -mx-1 border-b border-dashed border-slate-300 hover:border-brand hover:bg-brand-soft/60 hover:text-brand-strong transition-colors cursor-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand`}
-    >
-      {displayText ?? `${value}${unit}`}
-    </button>
+    <span className={`inline-flex items-center justify-end ${heightClass} ${boxWidthClass} shrink-0`}>
+      <button
+        type="button"
+        data-testid={testId}
+        onClick={() => {
+          setDraft(String(value));
+          setEditing(true);
+        }}
+        title="點擊自訂數值"
+        aria-label={`${ariaLabel}目前為 ${displayText ?? `${value}${unit}`}，點擊可自訂數值`}
+        className={`${className} ${heightClass} inline-flex items-center justify-end px-1 rounded border-b border-dashed border-slate-300 hover:border-brand hover:bg-brand-soft/60 hover:text-brand-strong transition-colors cursor-text whitespace-nowrap leading-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-brand`}
+      >
+        {displayText ?? `${value}${unit}`}
+      </button>
+    </span>
   );
 }

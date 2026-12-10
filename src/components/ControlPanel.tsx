@@ -8,6 +8,8 @@ import {
   CopyPlus,
   Eye,
   EyeOff,
+  FileDown,
+  FileUp,
   Image as ImageIcon,
   Link2,
   Lock,
@@ -78,6 +80,8 @@ interface ControlPanelProps {
   onApplySavedPreset: (preset: SavedStylePreset) => void;
   onRenameSavedPreset: (id: string, name: string) => void;
   onDeleteSavedPreset: (id: string) => void;
+  onExportWorkspaceJson: () => void;
+  onImportWorkspaceJson: (file: File) => void;
 }
 
 type InspectorTab = 'layers' | 'output' | 'styles';
@@ -129,6 +133,8 @@ export function ControlPanel({
   onApplySavedPreset,
   onRenameSavedPreset,
   onDeleteSavedPreset,
+  onExportWorkspaceJson,
+  onImportWorkspaceJson,
 }: ControlPanelProps) {
   const [activeTab, setActiveTab] = useState<InspectorTab>('layers');
   const [showAdvancedText, setShowAdvancedText] = useState(false);
@@ -149,6 +155,7 @@ export function ControlPanel({
   const addLogoInputRef = useRef<HTMLInputElement | null>(null);
   const replaceLogoInputRef = useRef<HTMLInputElement | null>(null);
   const fontInputRef = useRef<HTMLInputElement | null>(null);
+  const projectJsonInputRef = useRef<HTMLInputElement | null>(null);
 
   const selectedLayer = layers.find((l) => l.id === selectedLayerId) ?? layers[0];
   const displayLayers = [...layers].reverse();
@@ -257,6 +264,18 @@ export function ControlPanel({
         onChange={handleFontFileChange}
         className="hidden"
         aria-label="上傳 TTF 或 OTF 自訂字型"
+      />
+      <input
+        ref={projectJsonInputRef}
+        type="file"
+        accept=".json,application/json"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) onImportWorkspaceJson(file);
+          e.target.value = '';
+        }}
+        className="hidden"
+        aria-label="匯入專案 JSON 備份檔案"
       />
 
       {/* Inspector Tab Bar */}
@@ -1672,6 +1691,39 @@ export function ControlPanel({
                     </button>
                   );
                 })}
+              </div>
+            </section>
+
+            <hr className="border-slate-200/80" />
+
+            <section className="space-y-2">
+              <div className="space-y-0.5">
+                <span className="block text-sm font-semibold text-slate-900">
+                  工作區專案備份與還原
+                </span>
+                <p className="text-[11px] text-slate-500">
+                  匯出完整 JSON 檔案（包含圖層、字型與樣式庫），可跨裝置快速還原編輯環境。
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  data-testid="export-project-json"
+                  onClick={onExportWorkspaceJson}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <FileDown className="w-3.5 h-3.5 text-brand" aria-hidden="true" />
+                  <span>匯出專案 JSON</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="import-project-json"
+                  onClick={() => projectJsonInputRef.current?.click()}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <FileUp className="w-3.5 h-3.5 text-slate-600" aria-hidden="true" />
+                  <span>匯入專案 JSON</span>
+                </button>
               </div>
             </section>
           </div>

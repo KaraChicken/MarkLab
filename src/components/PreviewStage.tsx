@@ -1,6 +1,7 @@
 import {
   ChangeEvent,
   PointerEvent as ReactPointerEvent,
+  WheelEvent as ReactWheelEvent,
   useCallback,
   useEffect,
   useMemo,
@@ -18,7 +19,9 @@ import {
   Copy,
   Download,
   Eye,
+  Hand,
   ImagePlus,
+  Maximize2,
   MoveHorizontal,
   Redo2,
   RotateCcw,
@@ -26,14 +29,15 @@ import {
   Trash2,
   Undo2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
+  CanvasPreviewEngine,
   UploadedPhoto,
   ensureAllLayerFontsLoaded,
   loadImageElement,
   preloadLayerAssets,
-  renderCompositeWorkspaceToCanvas,
-  renderWorkspaceToCanvas,
 } from '../utils/canvasRenderer';
 import {
   BatchItemStatus,
@@ -68,10 +72,16 @@ interface PreviewStageProps {
   isExportingComposite: boolean;
   batchProgress: { completed: number; total: number } | null;
   exportMessage: string | null;
+  saveStatus: 'saved' | 'saving';
+  zoom: number;
+  pan: { x: number; y: number };
   canUndo: boolean;
   canRedo: boolean;
   onUndo: () => void;
   onRedo: () => void;
+  onZoomChange: (nextZoom: number) => void;
+  onPanChange: (nextPan: { x: number; y: number }) => void;
+  onResetView: () => void;
   onBackdropChange: (backdrop: PreviewBackdrop) => void;
   onComparisonModeChange: (mode: ComparisonMode) => void;
   onAddPhotos: (files: FileList) => void;
@@ -88,6 +98,7 @@ interface PreviewStageProps {
   ) => void;
   onCopyPng: () => Promise<boolean>;
   onExportComposite: () => void;
+  onCancelBatch: () => void;
   onReset: () => void;
 }
 
@@ -108,6 +119,14 @@ type DragSession =
       centerY: number;
       startDist: number;
       startSize: number;
+    }
+  | {
+      kind: 'pan';
+      pointerId: number;
+      startClientX: number;
+      startClientY: number;
+      startPanX: number;
+      startPanY: number;
     };
 
 const BACKDROP_OPTIONS: { value: Exclude<PreviewBackdrop, 'photo'>; label: string }[] = [
@@ -149,10 +168,16 @@ export function PreviewStage({
   isExportingComposite,
   batchProgress,
   exportMessage,
+  saveStatus,
+  zoom,
+  pan,
   canUndo,
   canRedo,
   onUndo,
   onRedo,
+  onZoomChange,
+  onPanChange,
+  onResetView,
   onBackdropChange,
   onComparisonModeChange,
   onAddPhotos,
@@ -165,27 +190,35 @@ export function PreviewStage({
   onUpdateLayer,
   onCopyPng,
   onExportComposite,
+  onCancelBatch,
   onReset,
 }: PreviewStageProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const engineRef = useRef<CanvasPreviewEngine | null>(null);
   const loadedPhotoRef = useRef<{ url: string; element: HTMLImageElement } | null>(null);
   const assetsMapRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const hitBoxesRef = useRef<LayerHitBox[]>([]);
   const dragSessionRef = useRef<DragSession | null>(null);
 
+  // Ref-based transient overrides prevent React state churn during 60fps drag & resize
+  const liveOverridesRef = useRef<Map<string, Partial<WatermarkLayer>>>(new Map());
+  const activeDragLayerIdRef = useRef<string | null>(null);
+  const snapGuidesRef = useRef<{ x: boolean; y: boolean }>({ x: false, y: false });
+  const rafIdRef = useRef<number | null>(null);
+  const lastDimsRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const spaceKeyPressedRef = useRef(false);
+
   const sliderStageRef = useRef<HTMLDivElement | null>(null);
   const sliderDraggingRef = useRef<number | null>(null);
   const batchFillRef = useRef<HTMLDivElement | null>(null);
+  const viewportBoxRef = useRef<HTMLDivElement | null>(null);
 
   const [copied, setCopied] = useState(false);
-  const [snapGuides, setSnapGuides] = useState<{ x: boolean; y: boolean }>({
-    x: false,
-    y: false,
-  });
-  const [cursorStyle, setCursorStyle] = useState<'default' | 'grab' | 'grabbing' | 'nwse-resize'>(
-    'default'
-  );
+  const [panToolActive, setPanToolActive] = useState(false);
+  const [cursorStyle, setCursorStyle] = useState<
+    'default' | 'grab' | 'grabbing' | 'nwse-resize'
+  >('default');
   const [splitPercent, setSplitPercent] = useState(50);
 
   const validation = useMemo(() => validateLayers(layers), [layers]);
@@ -214,14 +247,72 @@ export function PreviewStage({
   const canDragOnCanvas =
     effectiveComparison === 'composite' || effectiveComparison === 'side-by-side';
 
-  // Keep split slider CSS variable synced cleanly without inline JSX styles
+  // Store latest render inputs in a ref so rAF loop always renders freshest state
+  const latestRenderStateRef = useRef({
+    layers,
+    output,
+    customFonts,
+    selectedLayerId,
+    lockedLayerIds,
+    isPhotoMode,
+    activePhoto,
+    effectiveComparison,
+    validationValid: validation.valid,
+  });
+  latestRenderStateRef.current = {
+    layers,
+    output,
+    customFonts,
+    selectedLayerId,
+    lockedLayerIds,
+    isPhotoMode,
+    activePhoto,
+    effectiveComparison,
+    validationValid: validation.valid,
+  };
+
+  // Dispose offscreen engine buffers on unmount
+  useEffect(() => {
+    return () => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+      }
+      engineRef.current?.dispose();
+      engineRef.current = null;
+    };
+  }, []);
+
+  // Track Spacebar for quick canvas pan
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && !spaceKeyPressedRef.current) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+          spaceKeyPressedRef.current = true;
+        }
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        spaceKeyPressedRef.current = false;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, []);
+
+  // Sync split slider CSS variable
   useEffect(() => {
     if (sliderStageRef.current) {
       sliderStageRef.current.style.setProperty('--split-pct', `${splitPercent}%`);
     }
   }, [splitPercent, effectiveComparison, activePhoto]);
 
-  // Keep batch progress bar CSS width synced without inline JSX styles
+  // Sync batch progress CSS width
   useEffect(() => {
     if (batchFillRef.current && batchProgress && batchProgress.total > 0) {
       const pct = Math.min(100, Math.round((batchProgress.completed / batchProgress.total) * 100));
@@ -229,93 +320,144 @@ export function PreviewStage({
     }
   }, [batchProgress]);
 
-  // Draw workspace canvas (supports multi-layer text, image logo, QR code, and photo composite)
+  // Apply viewport zoom/pan via DOM transform without re-rendering canvas bitmaps
   useEffect(() => {
-    if (effectiveComparison === 'original') return;
-    let cancelled = false;
+    if (viewportBoxRef.current) {
+      viewportBoxRef.current.style.setProperty(
+        'transform',
+        `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`
+      );
+    }
+  }, [zoom, pan, effectiveComparison]);
+
+  const executeRenderFrame = useCallback(() => {
+    rafIdRef.current = null;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const state = latestRenderStateRef.current;
+    if (state.effectiveComparison === 'original') return;
+
+    if (!engineRef.current) {
+      engineRef.current = new CanvasPreviewEngine();
+    }
+
+    let photoPayload: { url: string; element: HTMLImageElement } | null = null;
+    if (state.isPhotoMode && state.activePhoto) {
+      if (loadedPhotoRef.current?.url === state.activePhoto.url) {
+        photoPayload = loadedPhotoRef.current;
+      } else {
+        return; // Async loader effect will schedule re-render once image resolves
+      }
+    }
 
     const overlayOptions = {
-      selectedLayerId,
-      lockedLayerIds,
-      snapGuides,
+      selectedLayerId: state.selectedLayerId,
+      lockedLayerIds: state.lockedLayerIds,
+      snapGuides: snapGuidesRef.current,
       showSelectionOverlay:
-        validation.valid &&
-        effectiveComparison !== 'slider' &&
-        layers.some((l) => l.id === selectedLayerId && l.visible && l.mode === 'single'),
+        state.validationValid &&
+        state.effectiveComparison !== 'slider' &&
+        state.layers.some(
+          (l) => l.id === state.selectedLayerId && l.visible && l.mode === 'single'
+        ),
     };
 
-    const drawFrame = async () => {
-      if (cancelled || !canvasRef.current) return;
+    const rendered = engineRef.current.render({
+      canvas,
+      layers: state.layers,
+      output: state.output,
+      customFonts: state.customFonts,
+      assetsMap: assetsMapRef.current,
+      photo: photoPayload,
+      overlay: overlayOptions,
+      liveOverrides: liveOverridesRef.current,
+      dragLayerId: activeDragLayerIdRef.current,
+      minPreviewDimension: photoPayload ? 520 : undefined,
+      maxPreviewDimension: photoPayload ? 1400 : undefined,
+    });
 
-      if (isPhotoMode && activePhoto) {
-        let imgEl =
-          loadedPhotoRef.current?.url === activePhoto.url
-            ? loadedPhotoRef.current.element
-            : null;
-        if (!imgEl) {
-          try {
-            imgEl = await loadImageElement(activePhoto.url);
-            loadedPhotoRef.current = { url: activePhoto.url, element: imgEl };
-          } catch {
-            return;
-          }
-        }
-        if (cancelled || !canvasRef.current) return;
-        const rendered = renderCompositeWorkspaceToCanvas(
-          canvasRef.current,
-          imgEl,
-          layers,
-          output,
-          customFonts,
-          assetsMapRef.current,
-          {
-            ...overlayOptions,
-            minPreviewDimension: 520,
-            maxPreviewDimension: 1400,
-          }
+    hitBoxesRef.current = rendered.hitBoxes;
+    if (
+      rendered.width !== lastDimsRef.current.width ||
+      rendered.height !== lastDimsRef.current.height
+    ) {
+      lastDimsRef.current = { width: rendered.width, height: rendered.height };
+      onDimensionsChange({ width: rendered.width, height: rendered.height });
+    }
+  }, [onDimensionsChange]);
+
+  const scheduleRender = useCallback(() => {
+    if (rafIdRef.current !== null) return;
+    rafIdRef.current = window.requestAnimationFrame(executeRenderFrame);
+  }, [executeRenderFrame]);
+
+  // Preload image & font assets only when actual image URLs/fonts/photo URL change
+  const assetKey = useMemo(() => {
+    const imgUrls = layers
+      .filter((l) => l.type === 'image')
+      .map((l) => l.imageDataUrl)
+      .join('|');
+    const fontKeys = customFonts.map((f) => f.id).join('|');
+    const textKeys = layers
+      .filter((l) => l.type === 'text')
+      .map((l) => `${l.fontStyle}:${l.fontWeight}:${l.customFontId ?? ''}:${l.text}`)
+      .join('|');
+    return `${isPhotoMode ? activePhoto?.url ?? '' : ''}|${imgUrls}|${fontKeys}|${textKeys}`;
+  }, [layers, customFonts, isPhotoMode, activePhoto]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const loadAssets = async () => {
+      const tasks: Promise<unknown>[] = [
+        preloadLayerAssets(layers).then((map) => {
+          assetsMapRef.current = map;
+        }),
+        ensureAllLayerFontsLoaded(layers, customFonts),
+      ];
+
+      if (isPhotoMode && activePhoto && loadedPhotoRef.current?.url !== activePhoto.url) {
+        tasks.push(
+          loadImageElement(activePhoto.url)
+            .then((el) => {
+              if (!cancelled) {
+                loadedPhotoRef.current = { url: activePhoto.url, element: el };
+              }
+            })
+            .catch(() => {
+              // Ignore failed image load
+            })
         );
-        hitBoxesRef.current = rendered.hitBoxes;
-        onDimensionsChange({ width: rendered.width, height: rendered.height });
-      } else {
-        const rendered = renderWorkspaceToCanvas(
-          canvasRef.current,
-          layers,
-          output,
-          customFonts,
-          assetsMapRef.current,
-          overlayOptions
-        );
-        hitBoxesRef.current = rendered.hitBoxes;
-        onDimensionsChange({ width: rendered.width, height: rendered.height });
+      }
+
+      await Promise.all(tasks);
+      if (!cancelled) {
+        scheduleRender();
       }
     };
 
-    void drawFrame();
-
-    void Promise.all([
-      preloadLayerAssets(layers).then((map) => {
-        assetsMapRef.current = map;
-      }),
-      ensureAllLayerFontsLoaded(layers, customFonts),
-    ]).then(() => {
-      if (!cancelled) void drawFrame();
-    });
-
+    void loadAssets();
     return () => {
       cancelled = true;
     };
+  }, [assetKey, activePhoto, customFonts, isPhotoMode, layers, scheduleRender]);
+
+  // Trigger single coalesced rAF render on layer/output/selection/comparison changes
+  useEffect(() => {
+    if (effectiveComparison === 'original') return;
+    scheduleRender();
   }, [
     layers,
     output,
     customFonts,
     selectedLayerId,
     lockedLayerIds,
-    snapGuides,
     isPhotoMode,
     activePhoto,
     effectiveComparison,
     validation.valid,
-    onDimensionsChange,
+    scheduleRender,
   ]);
 
   const clientToCanvasPoint = useCallback((clientX: number, clientY: number) => {
@@ -333,10 +475,35 @@ export function PreviewStage({
     };
   }, []);
 
+  const handleStageWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.15 : -0.15;
+    onZoomChange(Number(Math.min(3, Math.max(0.25, zoom + delta)).toFixed(2)));
+  };
+
   const handleCanvasPointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (!canDragOnCanvas || e.button !== 0) return;
+    if (!canDragOnCanvas) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
+
+    // Middle-mouse button, Space+drag, or explicit pan tool initiates canvas pan
+    if (e.button === 1 || panToolActive || spaceKeyPressedRef.current) {
+      e.preventDefault();
+      dragSessionRef.current = {
+        kind: 'pan',
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startPanX: pan.x,
+        startPanY: pan.y,
+      };
+      setCursorStyle('grabbing');
+      canvas.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    if (e.button !== 0) return;
 
     const pt = clientToCanvasPoint(e.clientX, e.clientY);
 
@@ -360,6 +527,7 @@ export function PreviewStage({
           ),
           startSize: activeLayer.type === 'text' ? activeLayer.fontSize : activeLayer.size,
         };
+        activeDragLayerIdRef.current = activeLayer.id;
         setCursorStyle('nwse-resize');
         canvas.setPointerCapture(e.pointerId);
         return;
@@ -381,6 +549,7 @@ export function PreviewStage({
             offsetX: pt.x - box.centerX,
             offsetY: pt.y - box.centerY,
           };
+          activeDragLayerIdRef.current = layer.id;
           setCursorStyle('grabbing');
           canvas.setPointerCapture(e.pointerId);
         }
@@ -393,26 +562,32 @@ export function PreviewStage({
     if (!canDragOnCanvas) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const pt = clientToCanvasPoint(e.clientX, e.clientY);
 
     const session = dragSessionRef.current;
     if (session && session.pointerId === e.pointerId) {
+      if (session.kind === 'pan') {
+        onPanChange({
+          x: Math.round(session.startPanX + (e.clientX - session.startClientX)),
+          y: Math.round(session.startPanY + (e.clientY - session.startClientY)),
+        });
+        return;
+      }
+
+      const pt = clientToCanvasPoint(e.clientX, e.clientY);
       if (session.kind === 'move') {
         const nextCenterX = pt.x - session.offsetX;
         const nextCenterY = pt.y - session.offsetY;
         const rawXNorm = nextCenterX / Math.max(1, pt.width);
         const rawYNorm = nextCenterY / Math.max(1, pt.height);
         const snapped = snapDragPosition(rawXNorm, rawYNorm);
-        setSnapGuides({ x: snapped.snappedX, y: snapped.snappedY });
-        onUpdateLayer(
-          session.layerId,
-          {
-            isFreePosition: true,
-            xNorm: snapped.xNorm,
-            yNorm: snapped.yNorm,
-          },
-          `drag:${session.layerId}`
-        );
+
+        snapGuidesRef.current = { x: snapped.snappedX, y: snapped.snappedY };
+        liveOverridesRef.current.set(session.layerId, {
+          isFreePosition: true,
+          xNorm: snapped.xNorm,
+          yNorm: snapped.yNorm,
+        });
+        scheduleRender();
       } else {
         const currentDist = Math.max(
           8,
@@ -420,30 +595,31 @@ export function PreviewStage({
         );
         const ratio = currentDist / session.startDist;
         const scaled = session.startSize * ratio;
+
         if (session.layerType === 'text') {
-          onUpdateLayer(
-            session.layerId,
-            { fontSize: clampFontSize(scaled) },
-            `resize:${session.layerId}`
-          );
+          liveOverridesRef.current.set(session.layerId, {
+            fontSize: clampFontSize(scaled),
+          });
         } else if (session.layerType === 'image') {
-          onUpdateLayer(
-            session.layerId,
-            { size: clampLogoSize(scaled) },
-            `resize:${session.layerId}`
-          );
+          liveOverridesRef.current.set(session.layerId, {
+            size: clampLogoSize(scaled),
+          });
         } else {
-          onUpdateLayer(
-            session.layerId,
-            { size: clampQrSize(scaled) },
-            `resize:${session.layerId}`
-          );
+          liveOverridesRef.current.set(session.layerId, {
+            size: clampQrSize(scaled),
+          });
         }
+        scheduleRender();
       }
       return;
     }
 
-    // Hover cursor feedback
+    if (panToolActive || spaceKeyPressedRef.current) {
+      setCursorStyle('grab');
+      return;
+    }
+
+    const pt = clientToCanvasPoint(e.clientX, e.clientY);
     const activeLayer = layers.find((l) => l.id === selectedLayerId);
     const activeBox = hitBoxesRef.current.find((b) => b.layerId === selectedLayerId);
     if (activeLayer && activeBox && !activeLayer.locked && activeLayer.mode === 'single') {
@@ -465,8 +641,25 @@ export function PreviewStage({
     const session = dragSessionRef.current;
     if (!session || session.pointerId !== e.pointerId) return;
     dragSessionRef.current = null;
-    setSnapGuides({ x: false, y: false });
-    setCursorStyle('default');
+
+    if (session.kind === 'move' || session.kind === 'resize') {
+      const pendingPatch = liveOverridesRef.current.get(session.layerId);
+      liveOverridesRef.current.delete(session.layerId);
+      activeDragLayerIdRef.current = null;
+      snapGuidesRef.current = { x: false, y: false };
+
+      if (pendingPatch) {
+        onUpdateLayer(
+          session.layerId,
+          pendingPatch as Record<string, unknown>,
+          `${session.kind}:${session.layerId}`
+        );
+      } else {
+        scheduleRender();
+      }
+    }
+
+    setCursorStyle(panToolActive ? 'grab' : 'default');
     try {
       canvasRef.current?.releasePointerCapture(e.pointerId);
     } catch {
@@ -536,6 +729,8 @@ export function PreviewStage({
       ? 'cursor-nwse-resize'
       : 'cursor-default';
 
+  const isViewModified = zoom !== 1 || pan.x !== 0 || pan.y !== 0;
+
   return (
     <main
       data-testid="preview-stage"
@@ -552,6 +747,7 @@ export function PreviewStage({
       data-dimensions={`${dimensions.width}x${dimensions.height}`}
       data-layer-count={layers.length}
       data-comparison-mode={effectiveComparison}
+      data-zoom={Math.round(zoom * 100)}
       data-can-undo={canUndo}
       data-can-redo={canRedo}
       className="order-1 lg:order-2 flex-1 flex flex-col min-w-0 bg-[#F3F4F6]"
@@ -637,36 +833,119 @@ export function PreviewStage({
                       : '匯出合成圖'}
                   </span>
                 </button>
-                <button
-                  type="button"
-                  aria-label="清除已載入圖片"
-                  onClick={onClearPhotos}
-                  className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg hover:bg-slate-200/70 transition-colors cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" aria-hidden="true" />
-                </button>
+                {isExportingComposite && photos.length > 1 && (
+                  <button
+                    type="button"
+                    data-testid="cancel-batch-button"
+                    onClick={onCancelBatch}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>取消批次</span>
+                  </button>
+                )}
+                {!isExportingComposite && (
+                  <button
+                    type="button"
+                    aria-label="清除已載入圖片"
+                    onClick={onClearPhotos}
+                    className="p-1.5 text-slate-500 hover:text-slate-800 rounded-lg hover:bg-slate-200/70 transition-colors cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                )}
               </>
             )}
           </div>
         </div>
 
-        {/* Metadata Readout + Undo/Redo + Copy PNG + Reset */}
-        <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 sm:gap-3 w-full sm:w-auto sm:ml-auto">
+        {/* Metadata + AutoSave + Zoom + Undo/Redo + Copy + Reset */}
+        <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 sm:gap-2.5 w-full sm:w-auto sm:ml-auto">
           <div className="flex items-center gap-2 text-xs text-slate-500 font-mono-tabular whitespace-nowrap">
             <span data-testid="canvas-dimensions">
               {dimensions.width} × {dimensions.height} px
             </span>
-            <span aria-hidden="true">·</span>
-            <span>
+            <span aria-hidden="true" className="hidden sm:inline">
+              ·
+            </span>
+            <span className="hidden sm:inline">
               {isPhotoMode
                 ? `合成 ${output.format.toUpperCase()}`
                 : `${output.format.toUpperCase()} ${
                     supportsTransparency(output.format) ? '透明背景' : '純白底'
                   }`}
             </span>
+            <span aria-hidden="true">·</span>
+            <span data-testid="autosave-status" className="text-slate-500">
+              {saveStatus === 'saving' ? '儲存中...' : '已自動儲存'}
+            </span>
           </div>
 
           <div className="inline-flex items-center gap-1.5 ml-auto sm:ml-0">
+            {/* Canvas Zoom & Pan Toolbar */}
+            <div
+              className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden divide-x divide-slate-200"
+              role="group"
+              aria-label="畫布縮放與平移"
+            >
+              <button
+                type="button"
+                aria-label="縮小畫布"
+                title="縮小 (-)"
+                onClick={() =>
+                  onZoomChange(Number(Math.max(0.25, zoom - 0.25).toFixed(2)))
+                }
+                className="p-1.5 text-slate-700 hover:bg-slate-50 hover:text-brand-hover transition-colors cursor-pointer"
+              >
+                <ZoomOut className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                data-testid="zoom-reset-btn"
+                onClick={onResetView}
+                title="重設縮放與位置 (0)"
+                className="px-2 py-1 text-[11px] font-semibold font-mono-tabular text-slate-700 hover:bg-slate-50 min-w-[46px] text-center cursor-pointer"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                aria-label="放大畫布"
+                title="放大 (+)"
+                onClick={() =>
+                  onZoomChange(Number(Math.min(3, zoom + 0.25).toFixed(2)))
+                }
+                className="p-1.5 text-slate-700 hover:bg-slate-50 hover:text-brand-hover transition-colors cursor-pointer"
+              >
+                <ZoomIn className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                aria-pressed={panToolActive}
+                aria-label="畫布平移手掌工具"
+                title="拖曳平移畫布（或按住空白鍵拖曳）"
+                onClick={() => setPanToolActive((v) => !v)}
+                className={`p-1.5 transition-colors cursor-pointer ${
+                  panToolActive
+                    ? 'bg-brand-soft text-brand-strong'
+                    : 'text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Hand className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+              {isViewModified && (
+                <button
+                  type="button"
+                  aria-label="置中復原畫布視角"
+                  title="復原置中"
+                  onClick={onResetView}
+                  className="p-1.5 text-brand-hover hover:bg-brand-soft transition-colors cursor-pointer"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
             <div
               className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden divide-x divide-slate-200"
               role="group"
@@ -720,7 +999,7 @@ export function PreviewStage({
         </div>
       </div>
 
-      {/* Original vs Composite Comparison Bar (shown when in Photo Mode) */}
+      {/* Original vs Composite Comparison Bar */}
       {isPhotoMode && activePhoto && (
         <div className="px-3 sm:px-6 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
           <div
@@ -759,7 +1038,9 @@ export function PreviewStage({
 
           <div className="flex items-center gap-2 text-xs text-slate-500">
             {effectiveComparison === 'composite' && (
-              <span className="hidden sm:inline">直接拖曳畫布圖層移動，或拖曳角落控制點縮放</span>
+              <span className="hidden sm:inline">
+                拖曳圖層移動、拖曳橘色角點縮放，或按住空白鍵平移畫布
+              </span>
             )}
             {effectiveComparison === 'slider' && (
               <span className="inline-flex items-center gap-1 font-mono-tabular">
@@ -807,7 +1088,10 @@ export function PreviewStage({
       )}
 
       {/* Live Preview Canvas Frame */}
-      <div className="flex-1 p-3 sm:p-5 lg:p-6 flex flex-col items-center justify-center relative overflow-hidden min-h-[220px] sm:min-h-[280px] lg:min-h-[360px]">
+      <div
+        onWheel={handleStageWheel}
+        className="flex-1 p-3 sm:p-5 lg:p-6 flex flex-col items-center justify-center relative overflow-hidden min-h-[220px] sm:min-h-[280px] lg:min-h-[360px]"
+      >
         {effectiveComparison === 'original' && activePhoto ? (
           <div className="relative w-full max-w-3xl h-[240px] sm:h-[320px] lg:h-[calc(100vh-280px)] flex items-center justify-center rounded-xl border border-slate-300/80 shadow-sm overflow-hidden bg-white p-2">
             <img
@@ -831,16 +1115,21 @@ export function PreviewStage({
             </div>
 
             <div className="relative flex flex-col items-center justify-center rounded-xl border border-slate-300/80 shadow-sm overflow-hidden bg-white p-2">
-              <canvas
-                ref={canvasRef}
-                data-testid="watermark-canvas"
-                aria-label="即時浮水印成品預覽畫布"
-                onPointerDown={handleCanvasPointerDown}
-                onPointerMove={handleCanvasPointerMove}
-                onPointerUp={endCanvasDrag}
-                onPointerCancel={endCanvasDrag}
-                className={`block max-w-full max-h-[190px] sm:max-h-[280px] lg:max-h-[calc(100vh-310px)] w-auto h-auto object-contain rounded touch-none select-none ${cursorClass}`}
-              />
+              <div
+                ref={viewportBoxRef}
+                className="will-change-transform origin-center flex items-center justify-center"
+              >
+                <canvas
+                  ref={canvasRef}
+                  data-testid="watermark-canvas"
+                  aria-label="即時浮水印成品預覽畫布"
+                  onPointerDown={handleCanvasPointerDown}
+                  onPointerMove={handleCanvasPointerMove}
+                  onPointerUp={endCanvasDrag}
+                  onPointerCancel={endCanvasDrag}
+                  className={`block max-w-full max-h-[190px] sm:max-h-[280px] lg:max-h-[calc(100vh-310px)] w-auto h-auto object-contain rounded touch-none select-none ${cursorClass}`}
+                />
+              </div>
               <span className="mt-1.5 text-xs font-semibold text-brand-hover">成品預覽</span>
             </div>
           </div>
@@ -892,34 +1181,39 @@ export function PreviewStage({
           </div>
         ) : (
           <div
-            className={`relative max-w-full max-h-[240px] sm:max-h-[300px] lg:max-h-[calc(100vh-250px)] flex items-center justify-center rounded-xl border border-slate-300/80 shadow-sm overflow-hidden ${stageSurfaceClass}`}
+            ref={viewportBoxRef}
+            className="will-change-transform origin-center max-w-full flex items-center justify-center"
           >
-            <canvas
-              ref={canvasRef}
-              data-testid="watermark-canvas"
-              aria-label="即時浮水印素材預覽畫布"
-              onPointerDown={handleCanvasPointerDown}
-              onPointerMove={handleCanvasPointerMove}
-              onPointerUp={endCanvasDrag}
-              onPointerCancel={endCanvasDrag}
-              className={`relative z-10 block max-w-full max-h-[234px] sm:max-h-[294px] lg:max-h-[calc(100vh-258px)] w-auto h-auto object-contain touch-none select-none ${cursorClass}`}
-            />
+            <div
+              className={`relative max-w-full max-h-[240px] sm:max-h-[300px] lg:max-h-[calc(100vh-250px)] flex items-center justify-center rounded-xl border border-slate-300/80 shadow-sm overflow-hidden ${stageSurfaceClass}`}
+            >
+              <canvas
+                ref={canvasRef}
+                data-testid="watermark-canvas"
+                aria-label="即時浮水印素材預覽畫布"
+                onPointerDown={handleCanvasPointerDown}
+                onPointerMove={handleCanvasPointerMove}
+                onPointerUp={endCanvasDrag}
+                onPointerCancel={endCanvasDrag}
+                className={`relative z-10 block max-w-full max-h-[234px] sm:max-h-[294px] lg:max-h-[calc(100vh-258px)] w-auto h-auto object-contain touch-none select-none ${cursorClass}`}
+              />
 
-            {!validation.valid && (
-              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center p-6 text-center bg-white/85 backdrop-blur-[1px]">
-                <p className="text-sm font-semibold text-slate-800">尚未設定有效浮水印圖層</p>
-                <p className="mt-1 text-xs text-slate-500">
-                  {validation.error ?? '請輸入文字、上傳 Logo 或啟用圖層顯示'}
-                </p>
-              </div>
-            )}
+              {!validation.valid && (
+                <div className="absolute inset-0 z-20 flex flex-col items-center justify-center p-6 text-center bg-white/85 backdrop-blur-[1px]">
+                  <p className="text-sm font-semibold text-slate-800">尚未設定有效浮水印圖層</p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    {validation.error ?? '請輸入文字、上傳 Logo 或啟用圖層顯示'}
+                  </p>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
-        {/* Drag hint bar when in standalone composite mode */}
+        {/* Drag hint bar */}
         {!isPhotoMode && validation.valid && (
           <p className="mt-2 text-[11px] text-slate-500 hidden sm:block">
-            提示：可直接於畫布拖曳單一圖層定位（靠近中心自動吸附對齊線），或拖曳橘色角落控制點縮放大小
+            提示：可直接於畫布拖曳圖層定位（靠近中心自動吸附），或拖曳橘色角點縮放、Ctrl+滾輪縮放畫布
           </p>
         )}
 
@@ -963,8 +1257,9 @@ export function PreviewStage({
 
             <button
               type="button"
+              disabled={isExportingComposite}
               onClick={onClearPhotos}
-              className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-red-600 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-red-600 disabled:opacity-40 transition-colors cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
               <span>全部清空</span>
@@ -994,15 +1289,20 @@ export function PreviewStage({
                     className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
                   >
                     <img
-                      src={photo.url}
+                      src={photo.thumbUrl}
                       alt={photo.name}
+                      loading="lazy"
+                      decoding="async"
                       className="w-9 h-9 rounded object-cover shrink-0 bg-slate-100"
                     />
                     <div className="min-w-0 flex-1">
                       <p className="text-[11px] font-medium text-slate-800 truncate">
                         {photo.name}
                       </p>
-                      <p className={`text-[10px] font-medium ${statusInfo.className}`}>
+                      <p
+                        title={photo.error}
+                        className={`text-[10px] font-medium ${statusInfo.className}`}
+                      >
                         {statusInfo.text}
                       </p>
                     </div>
@@ -1012,7 +1312,7 @@ export function PreviewStage({
                     <div className="flex items-center gap-0.5">
                       <button
                         type="button"
-                        disabled={index === 0}
+                        disabled={index === 0 || isExportingComposite}
                         aria-label={`前移 ${photo.name}`}
                         onClick={() => onMovePhoto(index, 'left')}
                         className="p-0.5 text-slate-400 hover:text-slate-700 disabled:opacity-30 cursor-pointer"
@@ -1021,7 +1321,7 @@ export function PreviewStage({
                       </button>
                       <button
                         type="button"
-                        disabled={index === photos.length - 1}
+                        disabled={index === photos.length - 1 || isExportingComposite}
                         aria-label={`後移 ${photo.name}`}
                         onClick={() => onMovePhoto(index, 'right')}
                         className="p-0.5 text-slate-400 hover:text-slate-700 disabled:opacity-30 cursor-pointer"
@@ -1031,9 +1331,10 @@ export function PreviewStage({
                     </div>
                     <button
                       type="button"
+                      disabled={isExportingComposite}
                       aria-label={`移除 ${photo.name}`}
                       onClick={() => onDeletePhoto(index)}
-                      className="p-0.5 text-slate-400 hover:text-red-600 cursor-pointer"
+                      className="p-0.5 text-slate-400 hover:text-red-600 disabled:opacity-30 cursor-pointer"
                     >
                       <X className="w-3 h-3" aria-hidden="true" />
                     </button>

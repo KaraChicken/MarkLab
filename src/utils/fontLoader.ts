@@ -1,6 +1,9 @@
 import { CustomFontRecord, TextWatermarkLayer } from './layersEngine';
 import { resolveWatermarkFont } from './watermarkEngine';
 
+const loadedFontCacheKeys = new Set<string>();
+const restoredCustomFontIds = new Set<string>();
+
 function fileToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -14,6 +17,19 @@ function fileToDataUrl(file: File): Promise<string> {
     reader.onerror = () => reject(new Error('無法讀取字型檔案'));
     reader.readAsDataURL(file);
   });
+}
+
+export function clearFontLoadingCache(): void {
+  loadedFontCacheKeys.clear();
+  restoredCustomFontIds.clear();
+}
+
+export function hasLoadedFontKey(cacheKey: string): boolean {
+  return loadedFontCacheKeys.has(cacheKey);
+}
+
+export function markLoadedFontKey(cacheKey: string): void {
+  loadedFontCacheKeys.add(cacheKey);
 }
 
 export async function registerCustomFontFromFile(file: File): Promise<CustomFontRecord> {
@@ -31,6 +47,7 @@ export async function registerCustomFontFromFile(file: File): Promise<CustomFont
     const face = new FontFace(familyName, `url(${dataUrl})`);
     await face.load();
     document.fonts.add(face);
+    restoredCustomFontIds.add(id);
     await document.fonts.ready;
   }
 
@@ -42,20 +59,35 @@ export async function registerCustomFontFromFile(file: File): Promise<CustomFont
   };
 }
 
-export async function restoreCustomFonts(fonts: CustomFontRecord[]): Promise<void> {
-  if (typeof FontFace === 'undefined' || typeof document === 'undefined') return;
+export async function restoreCustomFonts(
+  fonts: CustomFontRecord[],
+  targetFonts?: FontFaceSet
+): Promise<void> {
+  const fontSet =
+    targetFonts ??
+    (typeof document !== 'undefined' ? document.fonts : undefined);
+  if (typeof FontFace === 'undefined' || !fontSet) return;
+
   const loadedFamilies = new Set<string>();
-  document.fonts.forEach((f) => {
+  fontSet.forEach((f) => {
     loadedFamilies.add(f.family.replace(/["']/g, ''));
   });
 
+  const pending = fonts.filter(
+    (font) => font.dataUrl && !loadedFamilies.has(font.familyName)
+  );
+  if (pending.length === 0) return;
+
   await Promise.all(
-    fonts.map(async (font) => {
-      if (!font.dataUrl || loadedFamilies.has(font.familyName)) return;
+    pending.map(async (font) => {
+      if (!font.dataUrl) return;
       try {
         const face = new FontFace(font.familyName, `url(${font.dataUrl})`);
         await face.load();
-        document.fonts.add(face);
+        fontSet.add(face);
+        if (!targetFonts) {
+          restoredCustomFontIds.add(font.id);
+        }
       } catch {
         // Ignore broken persisted font entries gracefully
       }
@@ -63,7 +95,7 @@ export async function restoreCustomFonts(fonts: CustomFontRecord[]): Promise<voi
   );
 
   try {
-    await document.fonts.ready;
+    await fontSet.ready;
   } catch {
     // Ignore
   }

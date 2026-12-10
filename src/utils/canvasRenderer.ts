@@ -1,82 +1,158 @@
-import JSZip from 'jszip';
-import QRCode from 'qrcode';
 import {
   BatchItemStatus,
   CustomFontRecord,
   ImageWatermarkLayer,
   LayerHitBox,
   OutputSettings,
-  QrWatermarkLayer,
   TextWatermarkLayer,
   WatermarkLayer,
-  computeImageLayerDimensions,
-  getRotatedBoxCorners,
-  isLayerContentValid,
-  resolveOutputDimensions,
 } from './layersEngine';
-import { resolveLayerFontString, restoreCustomFonts } from './fontLoader';
 import {
-  computeAnchorCenter,
-  computeOverlayScaleFactor,
-  computeRotatedBox,
-  computeTiledPositions,
-  getMimeType,
-  hexToRgba,
-  resolveCanvasDimensions,
-  supportsTransparency,
-} from './watermarkEngine';
+  hasLoadedFontKey,
+  markLoadedFontKey,
+  resolveLayerFontString,
+  restoreCustomFonts,
+} from './fontLoader';
+import {
+  DrawableImageSource,
+  PreviewOverlayOptions,
+  RenderResult,
+  applyLiveLayerOverride,
+  computeCompositeRenderSizing,
+  drawPreviewSelectionOverlay,
+  drawSingleWatermarkLayer,
+  renderCompositeSceneToContext,
+  resolveWorkspaceCanvasBounds,
+} from './canvasDrawCore';
+import { buildCompositeFilename, getMimeType, supportsTransparency } from './watermarkEngine';
 
-export interface RenderResult {
-  width: number;
-  height: number;
-  hitBoxes: LayerHitBox[];
-}
+export type { PreviewOverlayOptions, RenderResult };
 
 export interface UploadedPhoto {
   id: string;
   name: string;
   url: string;
+  thumbUrl: string;
   width: number;
   height: number;
   status?: BatchItemStatus;
   error?: string;
 }
 
-export interface PreviewOverlayOptions {
-  selectedLayerId?: string | null;
-  lockedLayerIds?: Set<string>;
-  snapGuides?: { x: boolean; y: boolean };
-  showSelectionOverlay?: boolean;
+const MAX_IMAGE_CACHE_SIZE = 40;
+const imageElementCache = new Map<string, HTMLImageElement>();
+const pendingImageLoads = new Map<string, Promise<HTMLImageElement>>();
+
+export function getImageCacheSize(): number {
+  return imageElementCache.size;
 }
 
-const imageElementCache = new Map<string, HTMLImageElement>();
+export function evictCachedImage(src: string): void {
+  imageElementCache.delete(src);
+  pendingImageLoads.delete(src);
+}
+
+export function clearStaleImageCache(activeUrls: Set<string>): number {
+  let evicted = 0;
+  for (const key of Array.from(imageElementCache.keys())) {
+    if (!activeUrls.has(key)) {
+      imageElementCache.delete(key);
+      evicted += 1;
+    }
+  }
+  return evicted;
+}
+
+function setCachedImageLru(src: string, img: HTMLImageElement): void {
+  if (imageElementCache.has(src)) {
+    imageElementCache.delete(src);
+  } else if (imageElementCache.size >= MAX_IMAGE_CACHE_SIZE) {
+    const oldestKey = imageElementCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      imageElementCache.delete(oldestKey);
+    }
+  }
+  imageElementCache.set(src, img);
+}
 
 export function loadImageElement(src: string): Promise<HTMLImageElement> {
   const cached = imageElementCache.get(src);
   if (cached && cached.complete && cached.naturalWidth > 0) {
+    setCachedImageLru(src, cached);
     return Promise.resolve(cached);
   }
-  return new Promise((resolve, reject) => {
+
+  const inflight = pendingImageLoads.get(src);
+  if (inflight) {
+    return inflight;
+  }
+
+  const promise = new Promise<HTMLImageElement>((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
-      imageElementCache.set(src, img);
+      pendingImageLoads.delete(src);
+      setCachedImageLru(src, img);
       resolve(img);
     };
-    img.onerror = () => reject(new Error('無法載入圖片'));
+    img.onerror = () => {
+      pendingImageLoads.delete(src);
+      reject(new Error('無法載入圖片'));
+    };
     img.src = src;
   });
+
+  pendingImageLoads.set(src, promise);
+  return promise;
+}
+
+/**
+ * Generates a compact thumbnail Object URL (max 96x96) so large batch filmstrips
+ * avoid decoding dozens of multi-megapixel photos inside the DOM.
+ */
+export async function createPhotoThumbnailUrl(
+  img: HTMLImageElement,
+  fallbackUrl: string,
+  maxSize = 96
+): Promise<string> {
+  try {
+    const nw = Math.max(1, img.naturalWidth || img.width);
+    const nh = Math.max(1, img.naturalHeight || img.height);
+    const scale = Math.min(1, maxSize / Math.max(nw, nh));
+    const tw = Math.max(24, Math.round(nw * scale));
+    const th = Math.max(24, Math.round(nh * scale));
+
+    const thumbCanvas = document.createElement('canvas');
+    thumbCanvas.width = tw;
+    thumbCanvas.height = th;
+    const ctx = thumbCanvas.getContext('2d');
+    if (!ctx) return fallbackUrl;
+
+    ctx.drawImage(img, 0, 0, tw, th);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      thumbCanvas.toBlob((b) => resolve(b), 'image/jpeg', 0.78)
+    );
+    thumbCanvas.width = 0;
+    thumbCanvas.height = 0;
+    return blob ? URL.createObjectURL(blob) : fallbackUrl;
+  } catch {
+    return fallbackUrl;
+  }
 }
 
 export async function preloadLayerAssets(
   layers: WatermarkLayer[]
 ): Promise<Map<string, HTMLImageElement>> {
   const result = new Map<string, HTMLImageElement>();
-  const imageUrls = layers
-    .filter((l): l is ImageWatermarkLayer => l.type === 'image' && Boolean(l.imageDataUrl))
-    .map((l) => l.imageDataUrl);
+  const uniqueUrls = Array.from(
+    new Set(
+      layers
+        .filter((l): l is ImageWatermarkLayer => l.type === 'image' && Boolean(l.imageDataUrl))
+        .map((l) => l.imageDataUrl)
+    )
+  );
 
   await Promise.all(
-    imageUrls.map(async (url) => {
+    uniqueUrls.map(async (url) => {
       try {
         const el = await loadImageElement(url);
         result.set(url, el);
@@ -97,561 +173,363 @@ export async function ensureAllLayerFontsLoaded(
   await restoreCustomFonts(customFonts);
 
   const textLayers = layers.filter((l): l is TextWatermarkLayer => l.type === 'text');
-  await Promise.all(
-    textLayers.map(async (layer) => {
-      const { fontString } = resolveLayerFontString(
-        layer,
-        Math.max(16, layer.fontSize),
-        customFonts
-      );
-      const sampleText = `${layer.text?.trim() || ''} ClearMark © 授權`;
-      try {
-        await document.fonts.load(fontString, sampleText);
-      } catch {
-        // Fallback gracefully to system fonts
-      }
-    })
-  );
+  const pendingLoads: Promise<unknown>[] = [];
 
-  try {
-    await document.fonts.ready;
-  } catch {
-    // Ignore
-  }
-}
-
-function measureLineWidth(
-  ctx: CanvasRenderingContext2D,
-  line: string,
-  letterSpacing: number
-): number {
-  if (!line) return 0;
-  if (letterSpacing === 0) {
-    return ctx.measureText(line).width;
-  }
-  const chars = [...line];
-  let total = 0;
-  for (let i = 0; i < chars.length; i += 1) {
-    total += ctx.measureText(chars[i]).width;
-    if (i < chars.length - 1) {
-      total += letterSpacing;
-    }
-  }
-  return Math.max(0, total);
-}
-
-function measureTextBlock(
-  ctx: CanvasRenderingContext2D,
-  lines: string[],
-  fontSize: number,
-  fontString: string,
-  letterSpacing: number
-): { width: number; height: number; lineHeight: number } {
-  ctx.save();
-  ctx.font = fontString;
-  const lineHeight = Math.round(fontSize * 1.28);
-  let maxWidth = 0;
-
-  for (const line of lines) {
-    const w = measureLineWidth(ctx, line || ' ', letterSpacing);
-    if (w > maxWidth) {
-      maxWidth = w;
-    }
-  }
-  ctx.restore();
-
-  return {
-    width: Math.max(24, Math.ceil(maxWidth)),
-    height: Math.max(fontSize, Math.ceil(lines.length * lineHeight)),
-    lineHeight,
-  };
-}
-
-function drawLineText(
-  ctx: CanvasRenderingContext2D,
-  line: string,
-  centerX: number,
-  y: number,
-  letterSpacing: number,
-  mode: 'fill' | 'stroke'
-) {
-  if (letterSpacing === 0) {
-    if (mode === 'stroke') {
-      ctx.strokeText(line, centerX, y);
-    } else {
-      ctx.fillText(line, centerX, y);
-    }
-    return;
-  }
-
-  const chars = [...line];
-  if (chars.length === 0) return;
-
-  const totalWidth = measureLineWidth(ctx, line, letterSpacing);
-  let cursorX = centerX - totalWidth / 2;
-
-  ctx.save();
-  ctx.textAlign = 'left';
-  for (let i = 0; i < chars.length; i += 1) {
-    const ch = chars[i];
-    if (mode === 'stroke') {
-      ctx.strokeText(ch, cursorX, y);
-    } else {
-      ctx.fillText(ch, cursorX, y);
-    }
-    cursorX += ctx.measureText(ch).width + letterSpacing;
-  }
-  ctx.restore();
-}
-
-function drawTextLines(
-  ctx: CanvasRenderingContext2D,
-  lines: string[],
-  x: number,
-  y: number,
-  lineHeight: number,
-  letterSpacing: number,
-  hasStroke: boolean,
-  hasShadow: boolean,
-  shadowColor: string,
-  shadowBlur: number,
-  shadowOffsetY: number
-) {
-  const totalHeight = (lines.length - 1) * lineHeight;
-  const startY = y - totalHeight / 2;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const lineY = startY + i * lineHeight;
-
-    if (hasShadow) {
-      ctx.shadowColor = shadowColor;
-      ctx.shadowBlur = shadowBlur;
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = shadowOffsetY;
-    } else {
-      ctx.shadowColor = 'transparent';
-      ctx.shadowBlur = 0;
-      ctx.shadowOffsetY = 0;
-    }
-
-    if (hasStroke) {
-      drawLineText(ctx, lines[i], x, lineY, letterSpacing, 'stroke');
-      if (hasShadow) {
-        ctx.shadowColor = 'transparent';
-        ctx.shadowBlur = 0;
-        ctx.shadowOffsetY = 0;
-      }
-    }
-
-    drawLineText(ctx, lines[i], x, lineY, letterSpacing, 'fill');
-  }
-}
-
-function drawQrCodeCentered(
-  ctx: CanvasRenderingContext2D,
-  layer: QrWatermarkLayer,
-  centerX: number,
-  centerY: number,
-  sizePx: number
-) {
-  const safeContent = layer.content.trim() || 'https://clearmark.app';
-  let qr;
-  try {
-    qr = QRCode.create(safeContent, { errorCorrectionLevel: 'M' });
-  } catch {
-    return;
-  }
-
-  const moduleCount = qr.modules.size;
-  const quiet = Math.max(0, Math.min(4, Math.round(layer.quietZone)));
-  const totalModules = moduleCount + quiet * 2;
-  const moduleSize = sizePx / totalModules;
-  const halfSize = sizePx / 2;
-  const originX = centerX - halfSize;
-  const originY = centerY - halfSize;
-
-  ctx.save();
-  ctx.globalAlpha = layer.opacity;
-
-  if (layer.backgroundColor && layer.backgroundColor !== 'transparent') {
-    ctx.fillStyle = layer.backgroundColor;
-    ctx.fillRect(originX, originY, sizePx, sizePx);
-  }
-
-  ctx.fillStyle = layer.foregroundColor || '#0F172A';
-  for (let row = 0; row < moduleCount; row += 1) {
-    for (let col = 0; col < moduleCount; col += 1) {
-      if (qr.modules.get(row, col)) {
-        const px = originX + (col + quiet) * moduleSize;
-        const py = originY + (row + quiet) * moduleSize;
-        // Slight +0.35px overlap avoids hairline anti-aliasing seams between adjacent modules
-        ctx.fillRect(px, py, moduleSize + 0.35, moduleSize + 0.35);
-      }
-    }
-  }
-
-  ctx.restore();
-}
-
-function drawImageCentered(
-  ctx: CanvasRenderingContext2D,
-  img: HTMLImageElement,
-  layer: ImageWatermarkLayer,
-  centerX: number,
-  centerY: number,
-  width: number,
-  height: number
-) {
-  ctx.save();
-  ctx.globalAlpha = layer.opacity;
-  ctx.drawImage(img, centerX - width / 2, centerY - height / 2, width, height);
-  ctx.restore();
-}
-
-function drawSingleWatermarkLayer(
-  ctx: CanvasRenderingContext2D,
-  targetWidth: number,
-  targetHeight: number,
-  layer: WatermarkLayer,
-  customFonts: CustomFontRecord[],
-  assetsMap: Map<string, HTMLImageElement>,
-  scaleFactor = 1
-): LayerHitBox | null {
-  if (!layer.visible || !isLayerContentValid(layer)) {
-    return null;
-  }
-
-  const effectiveMargin = layer.margin * scaleFactor;
-  const effectiveSpacing = layer.spacing * scaleFactor;
-  const rad = (layer.angle * Math.PI) / 180;
-
-  if (layer.type === 'text') {
-    const effectiveFontSize = Math.max(8, layer.fontSize * scaleFactor);
-    const effectiveLetterSpacing = layer.letterSpacing * scaleFactor;
-    const effectiveStrokeWidth = layer.strokeWidth * scaleFactor;
-    const { fontString } = resolveLayerFontString(layer, effectiveFontSize, customFonts);
-    const lines = layer.text.split('\n');
-    const textBox = measureTextBlock(
-      ctx,
-      lines,
-      effectiveFontSize,
-      fontString,
-      effectiveLetterSpacing
+  for (const layer of textLayers) {
+    const { fontString } = resolveLayerFontString(
+      layer,
+      Math.max(16, layer.fontSize),
+      customFonts
     );
+    const sampleText = `${layer.text?.trim() || ''} ClearMark © 授權`;
+    const cacheKey = `${fontString}|${sampleText}`;
+    if (hasLoadedFontKey(cacheKey)) continue;
 
-    ctx.save();
-    ctx.font = fontString;
-    ctx.fillStyle = hexToRgba(layer.color, layer.opacity);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-
-    const hasStroke = effectiveStrokeWidth > 0;
-    if (hasStroke) {
-      ctx.lineJoin = 'round';
-      ctx.miterLimit = 2;
-      ctx.lineWidth = effectiveStrokeWidth * 2;
-      ctx.strokeStyle = hexToRgba(layer.strokeColor, layer.opacity);
-    }
-
-    const shadowColor = `rgba(0, 0, 0, ${Math.min(0.65, 0.38 * layer.opacity)})`;
-    const shadowBlur = Math.max(4, effectiveFontSize * 0.14);
-    const shadowOffsetY = Math.max(2, effectiveFontSize * 0.05);
-
-    if (layer.mode === 'single') {
-      const rotated = computeRotatedBox(textBox.width, textBox.height, layer.angle);
-      const anchor = layer.isFreePosition
-        ? {
-            x: Math.round(layer.xNorm * targetWidth),
-            y: Math.round(layer.yNorm * targetHeight),
-          }
-        : computeAnchorCenter(
-            targetWidth,
-            targetHeight,
-            rotated.width,
-            rotated.height,
-            layer.position,
-            effectiveMargin
-          );
-
-      ctx.translate(anchor.x, anchor.y);
-      ctx.rotate(rad);
-      drawTextLines(
-        ctx,
-        lines,
-        0,
-        0,
-        textBox.lineHeight,
-        effectiveLetterSpacing,
-        hasStroke,
-        layer.shadowEnabled,
-        shadowColor,
-        shadowBlur,
-        shadowOffsetY
-      );
-      ctx.restore();
-
-      return {
-        layerId: layer.id,
-        centerX: anchor.x,
-        centerY: anchor.y,
-        width: textBox.width,
-        height: textBox.height,
-        angle: layer.angle,
-      };
-    }
-
-    ctx.translate(targetWidth / 2, targetHeight / 2);
-    ctx.rotate(rad);
-    const positions = computeTiledPositions(
-      targetWidth,
-      targetHeight,
-      textBox.width,
-      textBox.height,
-      effectiveSpacing
+    pendingLoads.push(
+      document.fonts
+        .load(fontString, sampleText)
+        .then(() => markLoadedFontKey(cacheKey))
+        .catch(() => {
+          // Fallback gracefully to system fonts
+        })
     );
-    for (const pt of positions) {
-      drawTextLines(
-        ctx,
-        lines,
-        pt.x,
-        pt.y,
-        textBox.lineHeight,
-        effectiveLetterSpacing,
-        hasStroke,
-        layer.shadowEnabled,
-        shadowColor,
-        shadowBlur,
-        shadowOffsetY
-      );
-    }
-    ctx.restore();
-    return null;
   }
 
-  if (layer.type === 'image') {
-    const img =
-      assetsMap.get(layer.imageDataUrl) ?? imageElementCache.get(layer.imageDataUrl);
-    if (!img) return null;
-
-    const baseDims = computeImageLayerDimensions(layer);
-    const drawW = Math.max(12, baseDims.width * scaleFactor);
-    const drawH = Math.max(12, baseDims.height * scaleFactor);
-
-    ctx.save();
-    if (layer.mode === 'single') {
-      const rotated = computeRotatedBox(drawW, drawH, layer.angle);
-      const anchor = layer.isFreePosition
-        ? {
-            x: Math.round(layer.xNorm * targetWidth),
-            y: Math.round(layer.yNorm * targetHeight),
-          }
-        : computeAnchorCenter(
-            targetWidth,
-            targetHeight,
-            rotated.width,
-            rotated.height,
-            layer.position,
-            effectiveMargin
-          );
-
-      ctx.translate(anchor.x, anchor.y);
-      ctx.rotate(rad);
-      drawImageCentered(ctx, img, layer, 0, 0, drawW, drawH);
-      ctx.restore();
-
-      return {
-        layerId: layer.id,
-        centerX: anchor.x,
-        centerY: anchor.y,
-        width: drawW,
-        height: drawH,
-        angle: layer.angle,
-      };
+  if (pendingLoads.length > 0) {
+    await Promise.all(pendingLoads);
+    try {
+      await document.fonts.ready;
+    } catch {
+      // Ignore
     }
+  }
+}
 
-    ctx.translate(targetWidth / 2, targetHeight / 2);
-    ctx.rotate(rad);
-    const positions = computeTiledPositions(
-      targetWidth,
-      targetHeight,
-      drawW,
-      drawH,
-      effectiveSpacing
-    );
-    for (const pt of positions) {
-      drawImageCentered(ctx, img, layer, pt.x, pt.y, drawW, drawH);
-    }
-    ctx.restore();
-    return null;
+/**
+ * Standalone incremental Canvas Renderer Engine (P0/P3):
+ * - Caches static base scene + below/above layer split buffers offscreen
+ * - Separates watermark scene rendering from selection overlay drawing
+ * - Supports live ref-based drag/resize overrides with zero React state churn
+ */
+export class CanvasPreviewEngine {
+  private sceneCanvas: HTMLCanvasElement;
+  private belowCanvas: HTMLCanvasElement;
+  private aboveCanvas: HTMLCanvasElement;
+
+  private lastSceneKey = '';
+  private cachedSceneHitBoxes: LayerHitBox[] = [];
+  private cachedSceneDimensions = { width: 1024, height: 768 };
+
+  private lastDragKey = '';
+  private cachedDragPrefixHitBoxes: LayerHitBox[] = [];
+  private cachedDragSuffixHitBoxes: LayerHitBox[] = [];
+
+  constructor() {
+    this.sceneCanvas = document.createElement('canvas');
+    this.belowCanvas = document.createElement('canvas');
+    this.aboveCanvas = document.createElement('canvas');
   }
 
-  // QR Code layer
-  const qrSize = Math.max(24, layer.size * scaleFactor);
-  ctx.save();
-  if (layer.mode === 'single') {
-    const rotated = computeRotatedBox(qrSize, qrSize, layer.angle);
-    const anchor = layer.isFreePosition
-      ? {
-          x: Math.round(layer.xNorm * targetWidth),
-          y: Math.round(layer.yNorm * targetHeight),
+  public invalidate(): void {
+    this.lastSceneKey = '';
+    this.lastDragKey = '';
+  }
+
+  public dispose(): void {
+    this.invalidate();
+    this.sceneCanvas.width = 0;
+    this.sceneCanvas.height = 0;
+    this.belowCanvas.width = 0;
+    this.belowCanvas.height = 0;
+    this.aboveCanvas.width = 0;
+    this.aboveCanvas.height = 0;
+  }
+
+  public render(params: {
+    canvas: HTMLCanvasElement;
+    layers: WatermarkLayer[];
+    output: OutputSettings;
+    customFonts: CustomFontRecord[];
+    assetsMap: Map<string, HTMLImageElement>;
+    photo?: { url: string; element: HTMLImageElement } | null;
+    overlay?: PreviewOverlayOptions;
+    liveOverrides?: Map<string, Partial<WatermarkLayer>>;
+    dragLayerId?: string | null;
+    minPreviewDimension?: number;
+    maxPreviewDimension?: number;
+  }): RenderResult {
+    const {
+      canvas,
+      layers,
+      output,
+      customFonts,
+      assetsMap,
+      photo,
+      overlay,
+      liveOverrides,
+      dragLayerId,
+      minPreviewDimension,
+      maxPreviewDimension,
+    } = params;
+
+    const targetCtx = canvas.getContext('2d');
+    if (!targetCtx) {
+      return { width: 1024, height: 768, hitBoxes: [] };
+    }
+
+    const customFontSig = customFonts.map((f) => f.id).join(',');
+    const outputSig = `${output.canvasPreset}|${output.customWidth}|${output.customHeight}|${output.format}`;
+
+    // Determine canvas pixel dimensions & render scale
+    let drawW: number;
+    let drawH: number;
+    let exportWidth: number;
+    let exportHeight: number;
+    let scaleFactor: number;
+
+    if (photo) {
+      const sizing = computeCompositeRenderSizing(
+        photo.element.naturalWidth || photo.element.width,
+        photo.element.naturalHeight || photo.element.height,
+        output,
+        { minPreviewDimension, maxPreviewDimension }
+      );
+      drawW = sizing.drawWidth;
+      drawH = sizing.drawHeight;
+      exportWidth = sizing.targetWidth;
+      exportHeight = sizing.targetHeight;
+      scaleFactor = sizing.scaleFactor;
+    } else {
+      const bounds = resolveWorkspaceCanvasBounds(targetCtx, layers, output, customFonts);
+      drawW = bounds.width;
+      drawH = bounds.height;
+      exportWidth = bounds.width;
+      exportHeight = bounds.height;
+      scaleFactor = 1;
+    }
+
+    if (canvas.width !== drawW || canvas.height !== drawH) {
+      canvas.width = drawW;
+      canvas.height = drawH;
+    }
+
+    const activeOverrideLayerId =
+      dragLayerId && liveOverrides?.has(dragLayerId) ? dragLayerId : null;
+
+    // Fast incremental drag/resize path: reuse offscreen below/above layer buffers
+    if (activeOverrideLayerId) {
+      const dragIdx = layers.findIndex((l) => l.id === activeOverrideLayerId);
+      if (dragIdx !== -1) {
+        const staticLayersSig = layers
+          .map((l, idx) => (idx === dragIdx ? `DRAG:${l.id}` : JSON.stringify(l)))
+          .join('|');
+        const dragKey = `${photo?.url ?? 'none'}|${drawW}x${drawH}|${outputSig}|${customFontSig}|${assetsMap.size}|${staticLayersSig}`;
+
+        if (this.lastDragKey !== dragKey) {
+          this.rebuildIncrementalDragBuffers({
+            layers,
+            dragIdx,
+            drawW,
+            drawH,
+            scaleFactor,
+            output,
+            customFonts,
+            assetsMap,
+            photoElement: photo?.element,
+          });
+          this.lastDragKey = dragKey;
         }
-      : computeAnchorCenter(
-          targetWidth,
-          targetHeight,
-          rotated.width,
-          rotated.height,
-          layer.position,
-          effectiveMargin
+
+        targetCtx.save();
+        targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+        targetCtx.clearRect(0, 0, drawW, drawH);
+        targetCtx.drawImage(this.belowCanvas, 0, 0);
+
+        const activeLayer = applyLiveLayerOverride(layers[dragIdx], liveOverrides);
+        const activeHitBox = drawSingleWatermarkLayer(
+          targetCtx,
+          drawW,
+          drawH,
+          activeLayer,
+          customFonts,
+          assetsMap,
+          scaleFactor
         );
 
-    ctx.translate(anchor.x, anchor.y);
-    ctx.rotate(rad);
-    drawQrCodeCentered(ctx, layer, 0, 0, qrSize);
-    ctx.restore();
+        targetCtx.drawImage(this.aboveCanvas, 0, 0);
+
+        const combinedHitBoxes = [
+          ...this.cachedDragPrefixHitBoxes,
+          ...(activeHitBox ? [activeHitBox] : []),
+          ...this.cachedDragSuffixHitBoxes,
+        ];
+        drawPreviewSelectionOverlay(targetCtx, drawW, drawH, combinedHitBoxes, overlay);
+        targetCtx.restore();
+
+        return {
+          width: exportWidth,
+          height: exportHeight,
+          hitBoxes: combinedHitBoxes,
+        };
+      }
+    }
+
+    // Standard / Selection-only path: cache entire scene offscreen when layer data is unchanged
+    const sceneKey = `${photo?.url ?? 'none'}|${drawW}x${drawH}|${outputSig}|${customFontSig}|${assetsMap.size}|${JSON.stringify(layers)}`;
+
+    if (this.lastSceneKey !== sceneKey) {
+      if (this.sceneCanvas.width !== drawW || this.sceneCanvas.height !== drawH) {
+        this.sceneCanvas.width = drawW;
+        this.sceneCanvas.height = drawH;
+      }
+      const sceneCtx = this.sceneCanvas.getContext('2d');
+      if (sceneCtx) {
+        if (photo) {
+          this.cachedSceneHitBoxes = renderCompositeSceneToContext(
+            sceneCtx,
+            photo.element,
+            drawW,
+            drawH,
+            scaleFactor,
+            layers,
+            output,
+            customFonts,
+            assetsMap
+          );
+        } else {
+          sceneCtx.save();
+          sceneCtx.setTransform(1, 0, 0, 1, 0, 0);
+          sceneCtx.clearRect(0, 0, drawW, drawH);
+          if (!supportsTransparency(output.format)) {
+            sceneCtx.fillStyle = '#FFFFFF';
+            sceneCtx.fillRect(0, 0, drawW, drawH);
+          }
+          const boxes: LayerHitBox[] = [];
+          for (const layer of layers) {
+            const hb = drawSingleWatermarkLayer(
+              sceneCtx,
+              drawW,
+              drawH,
+              layer,
+              customFonts,
+              assetsMap,
+              1
+            );
+            if (hb) boxes.push(hb);
+          }
+          sceneCtx.restore();
+          this.cachedSceneHitBoxes = boxes;
+        }
+        this.cachedSceneDimensions = { width: exportWidth, height: exportHeight };
+        this.lastSceneKey = sceneKey;
+      }
+    }
+
+    targetCtx.save();
+    targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+    targetCtx.clearRect(0, 0, drawW, drawH);
+    targetCtx.drawImage(this.sceneCanvas, 0, 0);
+    drawPreviewSelectionOverlay(
+      targetCtx,
+      drawW,
+      drawH,
+      this.cachedSceneHitBoxes,
+      overlay
+    );
+    targetCtx.restore();
 
     return {
-      layerId: layer.id,
-      centerX: anchor.x,
-      centerY: anchor.y,
-      width: qrSize,
-      height: qrSize,
-      angle: layer.angle,
+      width: this.cachedSceneDimensions.width,
+      height: this.cachedSceneDimensions.height,
+      hitBoxes: this.cachedSceneHitBoxes,
     };
   }
 
-  ctx.translate(targetWidth / 2, targetHeight / 2);
-  ctx.rotate(rad);
-  const positions = computeTiledPositions(
-    targetWidth,
-    targetHeight,
-    qrSize,
-    qrSize,
-    effectiveSpacing
-  );
-  for (const pt of positions) {
-    drawQrCodeCentered(ctx, layer, pt.x, pt.y, qrSize);
-  }
-  ctx.restore();
-  return null;
-}
+  private rebuildIncrementalDragBuffers(params: {
+    layers: WatermarkLayer[];
+    dragIdx: number;
+    drawW: number;
+    drawH: number;
+    scaleFactor: number;
+    output: OutputSettings;
+    customFonts: CustomFontRecord[];
+    assetsMap: Map<string, HTMLImageElement>;
+    photoElement?: HTMLImageElement;
+  }): void {
+    const {
+      layers,
+      dragIdx,
+      drawW,
+      drawH,
+      scaleFactor,
+      output,
+      customFonts,
+      assetsMap,
+      photoElement,
+    } = params;
 
-function drawPreviewSelectionOverlay(
-  ctx: CanvasRenderingContext2D,
-  width: number,
-  height: number,
-  hitBoxes: LayerHitBox[],
-  overlay?: PreviewOverlayOptions
-) {
-  if (!overlay?.showSelectionOverlay) return;
-
-  // Draw center alignment snap lines when dragging near canvas center
-  if (overlay.snapGuides?.x || overlay.snapGuides?.y) {
-    ctx.save();
-    ctx.strokeStyle = '#ef7e1c';
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([6, 4]);
-    if (overlay.snapGuides.x) {
-      ctx.beginPath();
-      ctx.moveTo(width / 2, 0);
-      ctx.lineTo(width / 2, height);
-      ctx.stroke();
+    if (this.belowCanvas.width !== drawW || this.belowCanvas.height !== drawH) {
+      this.belowCanvas.width = drawW;
+      this.belowCanvas.height = drawH;
     }
-    if (overlay.snapGuides.y) {
-      ctx.beginPath();
-      ctx.moveTo(0, height / 2);
-      ctx.lineTo(width, height / 2);
-      ctx.stroke();
+    if (this.aboveCanvas.width !== drawW || this.aboveCanvas.height !== drawH) {
+      this.aboveCanvas.width = drawW;
+      this.aboveCanvas.height = drawH;
     }
-    ctx.restore();
-  }
 
-  if (!overlay.selectedLayerId) return;
-  const activeBox = hitBoxes.find((b) => b.layerId === overlay.selectedLayerId);
-  if (!activeBox) return;
+    const belowCtx = this.belowCanvas.getContext('2d');
+    const aboveCtx = this.aboveCanvas.getContext('2d');
+    const prefixBoxes: LayerHitBox[] = [];
+    const suffixBoxes: LayerHitBox[] = [];
 
-  const isLocked = overlay.lockedLayerIds?.has(activeBox.layerId) ?? false;
-  const corners = getRotatedBoxCorners(activeBox);
-
-  ctx.save();
-  ctx.strokeStyle = isLocked ? '#94A3B8' : '#ef7e1c';
-  ctx.lineWidth = Math.max(1.5, Math.min(3, width / 500));
-  if (isLocked) {
-    ctx.setLineDash([5, 4]);
-  }
-  ctx.beginPath();
-  ctx.moveTo(corners[0].x, corners[0].y);
-  ctx.lineTo(corners[1].x, corners[1].y);
-  ctx.lineTo(corners[2].x, corners[2].y);
-  ctx.lineTo(corners[3].x, corners[3].y);
-  ctx.closePath();
-  ctx.stroke();
-
-  if (!isLocked) {
-    ctx.setLineDash([]);
-    const handleSize = Math.max(8, Math.min(12, width / 95));
-    const halfHandle = handleSize / 2;
-    for (const corner of corners) {
-      ctx.fillStyle = '#FFFFFF';
-      ctx.strokeStyle = '#ef7e1c';
-      ctx.lineWidth = 2;
-      ctx.fillRect(
-        corner.x - halfHandle,
-        corner.y - halfHandle,
-        handleSize,
-        handleSize
-      );
-      ctx.strokeRect(
-        corner.x - halfHandle,
-        corner.y - halfHandle,
-        handleSize,
-        handleSize
-      );
+    if (belowCtx) {
+      belowCtx.save();
+      belowCtx.setTransform(1, 0, 0, 1, 0, 0);
+      belowCtx.clearRect(0, 0, drawW, drawH);
+      if (!supportsTransparency(output.format)) {
+        belowCtx.fillStyle = '#FFFFFF';
+        belowCtx.fillRect(0, 0, drawW, drawH);
+      }
+      if (photoElement) {
+        belowCtx.drawImage(photoElement, 0, 0, drawW, drawH);
+      }
+      for (let i = 0; i < dragIdx; i += 1) {
+        const hb = drawSingleWatermarkLayer(
+          belowCtx,
+          drawW,
+          drawH,
+          layers[i],
+          customFonts,
+          assetsMap,
+          scaleFactor
+        );
+        if (hb) prefixBoxes.push(hb);
+      }
+      belowCtx.restore();
     }
+
+    if (aboveCtx) {
+      aboveCtx.save();
+      aboveCtx.setTransform(1, 0, 0, 1, 0, 0);
+      aboveCtx.clearRect(0, 0, drawW, drawH);
+      for (let i = dragIdx + 1; i < layers.length; i += 1) {
+        const hb = drawSingleWatermarkLayer(
+          aboveCtx,
+          drawW,
+          drawH,
+          layers[i],
+          customFonts,
+          assetsMap,
+          scaleFactor
+        );
+        if (hb) suffixBoxes.push(hb);
+      }
+      aboveCtx.restore();
+    }
+
+    this.cachedDragPrefixHitBoxes = prefixBoxes;
+    this.cachedDragSuffixHitBoxes = suffixBoxes;
   }
-
-  ctx.restore();
-}
-
-function resolveWorkspaceCanvasBounds(
-  ctx: CanvasRenderingContext2D,
-  layers: WatermarkLayer[],
-  output: OutputSettings,
-  customFonts: CustomFontRecord[]
-): { width: number; height: number } {
-  const firstVisible = layers.find((l) => l.visible && isLayerContentValid(l));
-
-  let autoFallback = { width: 1024, height: 768 };
-  if (layers.some((l) => l.visible && l.mode === 'tiled')) {
-    autoFallback = { width: 1024, height: 1024 };
-  } else if (
-    layers.filter((l) => l.visible).length === 1 &&
-    firstVisible?.type === 'text' &&
-    firstVisible.mode === 'single' &&
-    !firstVisible.isFreePosition &&
-    firstVisible.position === 'center'
-  ) {
-    const { fontString } = resolveLayerFontString(
-      firstVisible,
-      firstVisible.fontSize,
-      customFonts
-    );
-    const lines = firstVisible.text.split('\n');
-    const textBox = measureTextBlock(
-      ctx,
-      lines,
-      firstVisible.fontSize,
-      fontString,
-      firstVisible.letterSpacing
-    );
-    autoFallback = resolveCanvasDimensions(
-      'auto',
-      textBox,
-      firstVisible.angle,
-      firstVisible.mode
-    );
-  }
-
-  return resolveOutputDimensions(output, autoFallback);
 }
 
 export function renderWorkspaceToCanvas(
@@ -721,79 +599,39 @@ export function renderCompositeWorkspaceToCanvas(
   }
 ): RenderResult {
   const ctx = canvas.getContext('2d');
-  const naturalW = Math.max(1, image.naturalWidth || image.width);
-  const naturalH = Math.max(1, image.naturalHeight || image.height);
+  const sizing = computeCompositeRenderSizing(
+    image.naturalWidth || image.width,
+    image.naturalHeight || image.height,
+    output,
+    options
+  );
 
-  const targetOut =
-    output.canvasPreset === 'custom'
-      ? resolveOutputDimensions(output, { width: naturalW, height: naturalH })
-      : { width: naturalW, height: naturalH };
-
-  let drawW = targetOut.width;
-  let drawH = targetOut.height;
-
-  if (options?.minPreviewDimension) {
-    const maxDim = Math.max(drawW, drawH);
-    if (maxDim > 0 && maxDim < options.minPreviewDimension) {
-      const ratio = options.minPreviewDimension / maxDim;
-      drawW = Math.max(1, Math.round(drawW * ratio));
-      drawH = Math.max(1, Math.round(drawH * ratio));
-    }
+  if (canvas.width !== sizing.drawWidth || canvas.height !== sizing.drawHeight) {
+    canvas.width = sizing.drawWidth;
+    canvas.height = sizing.drawHeight;
   }
 
-  if (options?.maxPreviewDimension) {
-    const maxDim = Math.max(drawW, drawH);
-    if (maxDim > options.maxPreviewDimension) {
-      const ratio = options.maxPreviewDimension / maxDim;
-      drawW = Math.max(1, Math.round(drawW * ratio));
-      drawH = Math.max(1, Math.round(drawH * ratio));
-    }
+  if (!ctx) {
+    return { width: sizing.targetWidth, height: sizing.targetHeight, hitBoxes: [] };
   }
 
-  if (canvas.width !== drawW || canvas.height !== drawH) {
-    canvas.width = drawW;
-    canvas.height = drawH;
-  }
+  const hitBoxes = renderCompositeSceneToContext(
+    ctx,
+    image,
+    sizing.drawWidth,
+    sizing.drawHeight,
+    sizing.scaleFactor,
+    layers,
+    output,
+    customFonts,
+    assetsMap
+  );
 
-  if (!ctx) return { width: targetOut.width, height: targetOut.height, hitBoxes: [] };
-
-  ctx.save();
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.clearRect(0, 0, drawW, drawH);
-
-  if (!supportsTransparency(output.format)) {
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, drawW, drawH);
-  }
-
-  // Draw base image scaled cleanly (preserving cover or full stretch to custom output bounds)
-  ctx.drawImage(image, 0, 0, drawW, drawH);
-
-  const exportScale = computeOverlayScaleFactor(targetOut.width, targetOut.height);
-  const previewRatio = drawW / targetOut.width;
-  const hitBoxes: LayerHitBox[] = [];
-
-  for (const layer of layers) {
-    const hitBox = drawSingleWatermarkLayer(
-      ctx,
-      drawW,
-      drawH,
-      layer,
-      customFonts,
-      assetsMap,
-      exportScale * previewRatio
-    );
-    if (hitBox) {
-      hitBoxes.push(hitBox);
-    }
-  }
-
-  drawPreviewSelectionOverlay(ctx, drawW, drawH, hitBoxes, options);
-  ctx.restore();
+  drawPreviewSelectionOverlay(ctx, sizing.drawWidth, sizing.drawHeight, hitBoxes, options);
 
   return {
-    width: targetOut.width,
-    height: targetOut.height,
+    width: sizing.targetWidth,
+    height: sizing.targetHeight,
     hitBoxes,
   };
 }
@@ -835,16 +673,22 @@ export async function exportWorkspaceBlob(
     ensureAllLayerFontsLoaded(layers, customFonts),
   ]);
   const offscreen = document.createElement('canvas');
-  const rendered = renderWorkspaceToCanvas(offscreen, layers, output, customFonts, assetsMap);
-  const blob = await canvasToBlob(offscreen, output.format, output.quality);
-  return { blob, width: rendered.width, height: rendered.height };
+  try {
+    const rendered = renderWorkspaceToCanvas(offscreen, layers, output, customFonts, assetsMap);
+    const blob = await canvasToBlob(offscreen, output.format, output.quality);
+    return { blob, width: rendered.width, height: rendered.height };
+  } finally {
+    offscreen.width = 0;
+    offscreen.height = 0;
+  }
 }
 
 export async function exportCompositeWorkspaceBlob(
   photo: UploadedPhoto,
   layers: WatermarkLayer[],
   output: OutputSettings,
-  customFonts: CustomFontRecord[] = []
+  customFonts: CustomFontRecord[] = [],
+  preloadedAssets?: Map<string, HTMLImageElement>
 ): Promise<{
   blob: Blob;
   width: number;
@@ -852,20 +696,208 @@ export async function exportCompositeWorkspaceBlob(
 }> {
   const [image, assetsMap] = await Promise.all([
     loadImageElement(photo.url),
-    preloadLayerAssets(layers),
+    preloadedAssets ? Promise.resolve(preloadedAssets) : preloadLayerAssets(layers),
     ensureAllLayerFontsLoaded(layers, customFonts),
   ]);
   const offscreen = document.createElement('canvas');
-  const rendered = renderCompositeWorkspaceToCanvas(
-    offscreen,
-    image,
-    layers,
-    output,
-    customFonts,
-    assetsMap
+  try {
+    const rendered = renderCompositeWorkspaceToCanvas(
+      offscreen,
+      image,
+      layers,
+      output,
+      customFonts,
+      assetsMap
+    );
+    const blob = await canvasToBlob(offscreen, output.format, output.quality);
+    return { blob, width: rendered.width, height: rendered.height };
+  } finally {
+    offscreen.width = 0;
+    offscreen.height = 0;
+  }
+}
+
+async function imageElementToBitmap(img: HTMLImageElement): Promise<ImageBitmap> {
+  try {
+    return await createImageBitmap(img);
+  } catch {
+    // Fallback for SVGs where direct createImageBitmap fails: rasterize via tiny canvas
+    const w = Math.max(1, img.naturalWidth || img.width || 512);
+    const h = Math.max(1, img.naturalHeight || img.height || 512);
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(img, 0, 0, w, h);
+    }
+    try {
+      return await createImageBitmap(c);
+    } finally {
+      c.width = 0;
+      c.height = 0;
+    }
+  }
+}
+
+async function exportBatchWithWorker(params: {
+  photos: UploadedPhoto[];
+  layers: WatermarkLayer[];
+  output: OutputSettings;
+  customFonts: CustomFontRecord[];
+  assetsMap: Map<string, HTMLImageElement>;
+  signal?: AbortSignal;
+  onProgress?: (
+    photoId: string,
+    status: BatchItemStatus,
+    completedCount: number,
+    totalCount: number,
+    error?: string
+  ) => void;
+}): Promise<{ zipBlob: Blob; successCount: number; failCount: number }> {
+  const { photos, layers, output, customFonts, assetsMap, signal, onProgress } = params;
+
+  const worker = new Worker(
+    new URL('../workers/batchExport.worker.ts', import.meta.url),
+    { type: 'module' }
   );
-  const blob = await canvasToBlob(offscreen, output.format, output.quality);
-  return { blob, width: rendered.width, height: rendered.height };
+
+  let successCount = 0;
+  let failCount = 0;
+
+  try {
+    const logoEntries: { url: string; bitmap: ImageBitmap }[] = [];
+    for (const [url, img] of assetsMap.entries()) {
+      const bitmap = await imageElementToBitmap(img);
+      logoEntries.push({ url, bitmap });
+    }
+
+    const waitForMessage = <T extends { type: string }>(
+      matcher: (msg: T) => boolean
+    ): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const onAbort = () => {
+          worker.postMessage({ type: 'cancel' });
+          reject(new DOMException('批次處理已取消', 'AbortError'));
+        };
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        const onMessage = (ev: MessageEvent<T>) => {
+          if (matcher(ev.data)) {
+            cleanup();
+            resolve(ev.data);
+          } else if (ev.data.type === 'fatal-error') {
+            cleanup();
+            reject(
+              new Error((ev.data as unknown as { error?: string }).error || 'Worker 錯誤')
+            );
+          }
+        };
+        const onError = (err: ErrorEvent) => {
+          cleanup();
+          reject(new Error(err.message || 'Worker 執行失敗'));
+        };
+        const cleanup = () => {
+          signal?.removeEventListener('abort', onAbort);
+          worker.removeEventListener('message', onMessage);
+          worker.removeEventListener('error', onError);
+        };
+        worker.addEventListener('message', onMessage);
+        worker.addEventListener('error', onError);
+      });
+
+    const readyPromise = waitForMessage<{ type: string }>((m) => m.type === 'ready');
+    worker.postMessage(
+      {
+        type: 'init',
+        layers,
+        output,
+        customFonts,
+        logos: logoEntries,
+      },
+      logoEntries.map((l) => l.bitmap)
+    );
+    await readyPromise;
+
+    for (const photo of photos) {
+      if (signal?.aborted) {
+        throw new DOMException('批次處理已取消', 'AbortError');
+      }
+
+      onProgress?.(photo.id, 'processing', successCount + failCount, photos.length);
+
+      try {
+        const response = await fetch(photo.url, { signal });
+        const blob = await response.blob();
+        const photoBitmap = await createImageBitmap(blob);
+
+        const resultPromise = waitForMessage<{
+          type: string;
+          photoId?: string;
+          error?: string;
+        }>((m) => (m.type === 'photo-done' || m.type === 'photo-error') && m.photoId === photo.id);
+
+        worker.postMessage(
+          {
+            type: 'process',
+            photoId: photo.id,
+            name: photo.name,
+            bitmap: photoBitmap,
+          },
+          [photoBitmap]
+        );
+
+        const result = await resultPromise;
+        if (result.type === 'photo-done') {
+          successCount += 1;
+          onProgress?.(photo.id, 'success', successCount + failCount, photos.length);
+        } else {
+          failCount += 1;
+          onProgress?.(
+            photo.id,
+            'error',
+            successCount + failCount,
+            photos.length,
+            result.error || '處理失敗'
+          );
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw err;
+        }
+        failCount += 1;
+        onProgress?.(
+          photo.id,
+          'error',
+          successCount + failCount,
+          photos.length,
+          err instanceof Error ? err.message : '處理失敗'
+        );
+      }
+    }
+
+    if (signal?.aborted) {
+      throw new DOMException('批次處理已取消', 'AbortError');
+    }
+
+    const donePromise = waitForMessage<{ type: 'done'; zipBuffer: ArrayBuffer }>(
+      (m) => m.type === 'done'
+    );
+    worker.postMessage({ type: 'finalize' });
+    const doneMsg = await donePromise;
+
+    return {
+      zipBlob: new Blob([doneMsg.zipBuffer], { type: 'application/zip' }),
+      successCount,
+      failCount,
+    };
+  } finally {
+    worker.terminate();
+  }
 }
 
 export async function exportBatchWorkspaceZip(
@@ -879,30 +911,68 @@ export async function exportBatchWorkspaceZip(
     completedCount: number,
     totalCount: number,
     error?: string
-  ) => void
+  ) => void,
+  signal?: AbortSignal
 ): Promise<{ zipBlob: Blob; successCount: number; failCount: number }> {
+  const [assetsMap] = await Promise.all([
+    preloadLayerAssets(layers),
+    ensureAllLayerFontsLoaded(layers, customFonts),
+  ]);
+
+  if (signal?.aborted) {
+    throw new DOMException('批次處理已取消', 'AbortError');
+  }
+
+  // Prefer off-main-thread Web Worker + OffscreenCanvas when available
+  const supportsWorkerBatch =
+    typeof Worker !== 'undefined' &&
+    typeof OffscreenCanvas !== 'undefined' &&
+    typeof createImageBitmap === 'function' &&
+    'convertToBlob' in OffscreenCanvas.prototype;
+
+  if (supportsWorkerBatch) {
+    try {
+      return await exportBatchWithWorker({
+        photos,
+        layers,
+        output,
+        customFonts,
+        assetsMap,
+        signal,
+        onProgress,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      // Fall back cleanly to chunked main-thread export if Worker environment blocks execution
+    }
+  }
+
+  // Lazy-load JSZip only when needed (P2)
+  const { default: JSZip } = await import('jszip');
   const zip = new JSZip();
   const usedNames = new Set<string>();
   let successCount = 0;
   let failCount = 0;
 
-  await Promise.all([
-    preloadLayerAssets(layers),
-    ensureAllLayerFontsLoaded(layers, customFonts),
-  ]);
-
   for (let i = 0; i < photos.length; i += 1) {
+    if (signal?.aborted) {
+      throw new DOMException('批次處理已取消', 'AbortError');
+    }
+
     const photo = photos[i];
     onProgress?.(photo.id, 'processing', successCount + failCount, photos.length);
 
     try {
-      const { blob } = await exportCompositeWorkspaceBlob(photo, layers, output, customFonts);
-      const withoutExt = photo.name.replace(/\.[^/.]+$/, '').trim() || 'photo';
-      const sanitized = withoutExt
-        .replace(/[\\/:*?"<>|]/g, '')
-        .replace(/\s+/g, '-')
-        .slice(0, 36);
-      let filename = `${sanitized || 'photo'}-watermarked.${output.format}`;
+      const { blob } = await exportCompositeWorkspaceBlob(
+        photo,
+        layers,
+        output,
+        customFonts,
+        assetsMap
+      );
+      let filename = buildCompositeFilename(photo.name, output.format);
 
       if (usedNames.has(filename)) {
         const dotIdx = filename.lastIndexOf('.');
@@ -929,8 +999,19 @@ export async function exportBatchWorkspaceZip(
         err instanceof Error ? err.message : '處理失敗'
       );
     }
+
+    // Yield to browser UI thread between heavy frames
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
   }
 
-  const zipBlob = await zip.generateAsync({ type: 'blob' });
+  if (signal?.aborted) {
+    throw new DOMException('批次處理已取消', 'AbortError');
+  }
+
+  const zipBlob = await zip.generateAsync({
+    type: 'blob',
+    compression: 'DEFLATE',
+    compressionOptions: { level: 3 },
+  });
   return { zipBlob, successCount, failCount };
 }
