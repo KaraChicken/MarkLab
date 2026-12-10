@@ -13,7 +13,34 @@ import {
 export type LayerType = 'text' | 'image' | 'qrcode';
 export type OutputCanvasPreset = 'auto' | 'square' | 'landscape' | 'portrait' | 'custom';
 export type ComparisonMode = 'composite' | 'side-by-side' | 'slider' | 'original';
-export type BatchItemStatus = 'pending' | 'processing' | 'success' | 'error';
+export type BatchItemStatus = 'pending' | 'processing' | 'success' | 'error' | 'cancelled';
+export type QuarterRotation = 0 | 90 | 180 | 270;
+
+export interface ImageCropRect {
+  x: number; // 0..1
+  y: number; // 0..1
+  width: number; // 0.1..1
+  height: number; // 0.1..1
+}
+
+export interface BatchSettings {
+  concurrency: 1 | 2 | 3 | 4;
+  filenamePattern: string;
+  zipChunkSize: number; // 0 = single zip, otherwise max items per zip part
+}
+
+export const DEFAULT_BATCH_SETTINGS: BatchSettings = {
+  concurrency: 2,
+  filenamePattern: '{name}-watermarked',
+  zipChunkSize: 0,
+};
+
+export const DEFAULT_IMAGE_CROP: ImageCropRect = {
+  x: 0,
+  y: 0,
+  width: 1,
+  height: 1,
+};
 
 export interface BaseWatermarkLayer {
   id: string;
@@ -48,11 +75,14 @@ export interface TextWatermarkLayer extends BaseWatermarkLayer {
 
 export interface ImageWatermarkLayer extends BaseWatermarkLayer {
   type: 'image';
+  imageAssetId?: string;
   imageDataUrl: string;
   imageName: string;
   naturalWidth: number;
   naturalHeight: number;
   size: number; // 24 to 1200 px width
+  crop?: ImageCropRect;
+  sourceRotation?: QuarterRotation;
 }
 
 export interface QrWatermarkLayer extends BaseWatermarkLayer {
@@ -77,9 +107,12 @@ export interface OutputSettings {
 
 export interface CustomFontRecord {
   id: string;
+  assetId?: string;
   name: string;
   familyName: string;
   dataUrl?: string;
+  status?: 'loading' | 'loaded' | 'error';
+  errorMessage?: string;
 }
 
 export interface SavedStylePreset {
@@ -142,13 +175,45 @@ export function createDefaultTextLayer(overrides?: Partial<TextWatermarkLayer>):
   };
 }
 
+export function normalizeCropRect(crop?: Partial<ImageCropRect> | null): ImageCropRect {
+  if (!crop) return { ...DEFAULT_IMAGE_CROP };
+  const x = Number.isFinite(crop.x) ? Math.min(0.9, Math.max(0, Number(crop.x))) : 0;
+  const y = Number.isFinite(crop.y) ? Math.min(0.9, Math.max(0, Number(crop.y))) : 0;
+  const maxW = Math.max(0.1, 1 - x);
+  const maxH = Math.max(0.1, 1 - y);
+  const width = Number.isFinite(crop.width)
+    ? Math.min(maxW, Math.max(0.1, Number(crop.width)))
+    : maxW;
+  const height = Number.isFinite(crop.height)
+    ? Math.min(maxH, Math.max(0.1, Number(crop.height)))
+    : maxH;
+  return {
+    x: Number(x.toFixed(4)),
+    y: Number(y.toFixed(4)),
+    width: Number(width.toFixed(4)),
+    height: Number(height.toFixed(4)),
+  };
+}
+
+export function rotateQuarter(
+  current: QuarterRotation = 0,
+  delta: 90 | -90 = 90
+): QuarterRotation {
+  const next = (((current + delta) % 360) + 360) % 360;
+  if (next === 90 || next === 180 || next === 270) return next;
+  return 0;
+}
+
 export function createImageLayer(params: {
+  imageAssetId?: string;
   imageDataUrl: string;
   imageName: string;
   naturalWidth: number;
   naturalHeight: number;
   size?: number;
   name?: string;
+  crop?: ImageCropRect;
+  sourceRotation?: QuarterRotation;
 }): ImageWatermarkLayer {
   return {
     id: createLayerId('image'),
@@ -165,11 +230,14 @@ export function createImageLayer(params: {
     yNorm: 0.5,
     margin: 40,
     spacing: 120,
+    imageAssetId: params.imageAssetId,
     imageDataUrl: params.imageDataUrl,
     imageName: params.imageName,
     naturalWidth: Math.max(1, params.naturalWidth),
     naturalHeight: Math.max(1, params.naturalHeight),
     size: clampLogoSize(params.size ?? 160),
+    crop: params.crop ? normalizeCropRect(params.crop) : { ...DEFAULT_IMAGE_CROP },
+    sourceRotation: params.sourceRotation ?? 0,
   };
 }
 
@@ -337,11 +405,35 @@ export function resolveOutputDimensions(
   };
 }
 
+export function computeEffectiveImageSourceDimensions(
+  naturalWidth: number,
+  naturalHeight: number,
+  crop?: ImageCropRect,
+  sourceRotation: QuarterRotation = 0
+): { width: number; height: number } {
+  const norm = normalizeCropRect(crop);
+  const croppedW = Math.max(1, Math.round(Math.max(1, naturalWidth) * norm.width));
+  const croppedH = Math.max(1, Math.round(Math.max(1, naturalHeight) * norm.height));
+  if (sourceRotation === 90 || sourceRotation === 270) {
+    return { width: croppedH, height: croppedW };
+  }
+  return { width: croppedW, height: croppedH };
+}
+
 export function computeImageLayerDimensions(
-  layer: Pick<ImageWatermarkLayer, 'naturalWidth' | 'naturalHeight' | 'size'>
+  layer: Pick<
+    ImageWatermarkLayer,
+    'naturalWidth' | 'naturalHeight' | 'size' | 'crop' | 'sourceRotation'
+  >
 ): { width: number; height: number } {
   const w = clampLogoSize(layer.size);
-  const ratio = Math.max(1, layer.naturalHeight) / Math.max(1, layer.naturalWidth);
+  const effective = computeEffectiveImageSourceDimensions(
+    layer.naturalWidth,
+    layer.naturalHeight,
+    layer.crop,
+    layer.sourceRotation ?? 0
+  );
+  const ratio = effective.height / Math.max(1, effective.width);
   return {
     width: w,
     height: Math.max(12, Math.round(w * ratio)),
@@ -475,7 +567,8 @@ export function estimateOutputFileSize(params: {
       activeCoverageRatio += modeFactor * charFactor * (layer.fontSize / 48);
       contentWeight += 1 + (layer.strokeWidth > 0 ? 0.25 : 0) + (layer.shadowEnabled ? 0.2 : 0);
     } else if (layer.type === 'image') {
-      const imgArea = layer.size * layer.size * (layer.naturalHeight / Math.max(1, layer.naturalWidth));
+      const dims = computeImageLayerDimensions(layer);
+      const imgArea = dims.width * dims.height;
       activeCoverageRatio += layer.mode === 'tiled' ? 0.38 : Math.min(0.45, imgArea / pixels);
       contentWeight += 2.2;
     } else {
@@ -616,3 +709,291 @@ export function formatShortcutBinding(binding: ShortcutBinding): string {
   return parts.join(' + ');
 }
 
+export function sanitizeBatchFilenamePattern(pattern: string): string {
+  const cleaned = pattern
+    .replace(/[\\/:*?"<>|]/g, '')
+    .replace(/\s+/g, '-')
+    .trim();
+  return cleaned || '{name}-watermarked';
+}
+
+export function formatBatchFilename(
+  pattern: string,
+  params: {
+    originalName: string;
+    index: number;
+    format: ExportFormat;
+    timestamp?: number;
+  }
+): string {
+  const withoutExt = params.originalName.replace(/\.[^/.]+$/, '').trim() || 'photo';
+  const safeBase = withoutExt
+    .replace(/[\\/:*?"<>|]/g, '')
+    .replace(/\s+/g, '-')
+    .slice(0, 36);
+
+  const dateStr = new Date(params.timestamp ?? Date.now())
+    .toISOString()
+    .slice(0, 10)
+    .replace(/-/g, '');
+  const indexStr = String(Math.max(1, params.index + 1)).padStart(3, '0');
+
+  const safePattern = sanitizeBatchFilenamePattern(pattern);
+  const rendered = safePattern
+    .replace(/\{name\}/gi, safeBase || 'photo')
+    .replace(/\{index\}/gi, indexStr)
+    .replace(/\{date\}/gi, dateStr)
+    .replace(/[\\/:*?"<>|]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 64);
+
+  const stem = rendered || `${safeBase || 'photo'}-watermarked`;
+  return `${stem}.${params.format}`;
+}
+
+function areCropsEqual(a?: ImageCropRect, b?: ImageCropRect): boolean {
+  if (a === b) return true;
+  const na = normalizeCropRect(a);
+  const nb = normalizeCropRect(b);
+  return (
+    na.x === nb.x &&
+    na.y === nb.y &&
+    na.width === nb.width &&
+    na.height === nb.height
+  );
+}
+
+export function areLayersStructurallyEqual(a: WatermarkLayer, b: WatermarkLayer): boolean {
+  if (a === b) return true;
+  if (a.type !== b.type) return false;
+
+  if (
+    a.id !== b.id ||
+    a.name !== b.name ||
+    a.visible !== b.visible ||
+    a.locked !== b.locked ||
+    a.opacity !== b.opacity ||
+    a.angle !== b.angle ||
+    a.mode !== b.mode ||
+    a.position !== b.position ||
+    a.isFreePosition !== b.isFreePosition ||
+    a.xNorm !== b.xNorm ||
+    a.yNorm !== b.yNorm ||
+    a.margin !== b.margin ||
+    a.spacing !== b.spacing
+  ) {
+    return false;
+  }
+
+  if (a.type === 'text' && b.type === 'text') {
+    return (
+      a.text === b.text &&
+      a.fontSize === b.fontSize &&
+      a.color === b.color &&
+      a.fontStyle === b.fontStyle &&
+      a.fontWeight === b.fontWeight &&
+      a.customFontId === b.customFontId &&
+      a.letterSpacing === b.letterSpacing &&
+      a.strokeWidth === b.strokeWidth &&
+      a.strokeColor === b.strokeColor &&
+      a.shadowEnabled === b.shadowEnabled
+    );
+  }
+
+  if (a.type === 'image' && b.type === 'image') {
+    const assetMatch =
+      a.imageAssetId && b.imageAssetId
+        ? a.imageAssetId === b.imageAssetId
+        : a.imageDataUrl === b.imageDataUrl;
+    return (
+      assetMatch &&
+      a.imageName === b.imageName &&
+      a.naturalWidth === b.naturalWidth &&
+      a.naturalHeight === b.naturalHeight &&
+      a.size === b.size &&
+      (a.sourceRotation ?? 0) === (b.sourceRotation ?? 0) &&
+      areCropsEqual(a.crop, b.crop)
+    );
+  }
+
+  if (a.type === 'qrcode' && b.type === 'qrcode') {
+    return (
+      a.content === b.content &&
+      a.size === b.size &&
+      a.foregroundColor === b.foregroundColor &&
+      a.backgroundColor === b.backgroundColor &&
+      a.quietZone === b.quietZone
+    );
+  }
+
+  return false;
+}
+
+export function areOutputSettingsEqual(a: OutputSettings, b: OutputSettings): boolean {
+  if (a === b) return true;
+  return (
+    a.canvasPreset === b.canvasPreset &&
+    a.customWidth === b.customWidth &&
+    a.customHeight === b.customHeight &&
+    a.lockAspectRatio === b.lockAspectRatio &&
+    a.format === b.format &&
+    a.quality === b.quality
+  );
+}
+
+export interface WorkspaceHistorySnapshot {
+  layers: WatermarkLayer[];
+  selectedLayerId: string;
+  output: OutputSettings;
+  activePresetId: string;
+}
+
+export function areWorkspaceSnapshotsEqual(
+  a: WorkspaceHistorySnapshot,
+  b: WorkspaceHistorySnapshot
+): boolean {
+  if (a === b) return true;
+  if (
+    a.selectedLayerId !== b.selectedLayerId ||
+    a.activePresetId !== b.activePresetId ||
+    !areOutputSettingsEqual(a.output, b.output)
+  ) {
+    return false;
+  }
+  if (a.layers.length !== b.layers.length) return false;
+  for (let i = 0; i < a.layers.length; i += 1) {
+    if (!areLayersStructurallyEqual(a.layers[i], b.layers[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function cloneLayerRefSafe(layer: WatermarkLayer): WatermarkLayer {
+  if (layer.type === 'image') {
+    return {
+      ...layer,
+      crop: layer.crop ? { ...layer.crop } : undefined,
+    };
+  }
+  return { ...layer };
+}
+
+function estimateLayerDeltaBytes(layer: WatermarkLayer): number {
+  if (layer.type === 'image') {
+    // Reference-based: when imageAssetId is used, heavy Base64 stays out of history deltas
+    return layer.imageAssetId ? 320 : Math.min(2048, layer.imageDataUrl.length + 320);
+  }
+  if (layer.type === 'text') {
+    return 240 + layer.text.length * 2;
+  }
+  return 220 + layer.content.length * 2;
+}
+
+/**
+ * Field-level Differential Codec for WorkspaceHistorySnapshot.
+ * Avoids duplicating untouched layers or large inline Base64 assets across history entries.
+ */
+export const workspaceSnapshotDiffCodec = {
+  isEqual: areWorkspaceSnapshotsEqual,
+  computeDelta(prev: WorkspaceHistorySnapshot, next: WorkspaceHistorySnapshot) {
+    const prevOrder = prev.layers.map((l) => l.id);
+    const nextOrder = next.layers.map((l) => l.id);
+    const prevById = new Map(prev.layers.map((l) => [l.id, l]));
+    const nextById = new Map(next.layers.map((l) => [l.id, l]));
+
+    const changedPrev = new Map<string, WatermarkLayer>();
+    const changedNext = new Map<string, WatermarkLayer>();
+    const addedIds = new Set<string>();
+    const removedPrev = new Map<string, WatermarkLayer>();
+    let byteSize = 96;
+
+    for (const [id, nextLayer] of nextById.entries()) {
+      const prevLayer = prevById.get(id);
+      if (!prevLayer) {
+        addedIds.add(id);
+        changedNext.set(id, cloneLayerRefSafe(nextLayer));
+        byteSize += estimateLayerDeltaBytes(nextLayer);
+      } else if (!areLayersStructurallyEqual(prevLayer, nextLayer)) {
+        changedPrev.set(id, cloneLayerRefSafe(prevLayer));
+        changedNext.set(id, cloneLayerRefSafe(nextLayer));
+        byteSize += estimateLayerDeltaBytes(nextLayer);
+      }
+    }
+
+    for (const [id, prevLayer] of prevById.entries()) {
+      if (!nextById.has(id)) {
+        removedPrev.set(id, cloneLayerRefSafe(prevLayer));
+        byteSize += estimateLayerDeltaBytes(prevLayer);
+      }
+    }
+
+    const orderChanged =
+      prevOrder.length !== nextOrder.length ||
+      prevOrder.some((id, idx) => id !== nextOrder[idx]);
+    const outputChanged = !areOutputSettingsEqual(prev.output, next.output);
+    const prevOutput = outputChanged ? { ...prev.output } : null;
+    const nextOutput = outputChanged ? { ...next.output } : null;
+
+    const prevSelected = prev.selectedLayerId;
+    const nextSelected = next.selectedLayerId;
+    const prevPreset = prev.activePresetId;
+    const nextPreset = next.activePresetId;
+
+    return {
+      byteSize,
+      undo(current: WorkspaceHistorySnapshot): WorkspaceHistorySnapshot {
+        const currentById = new Map(current.layers.map((l) => [l.id, l]));
+        const restoredLayers: WatermarkLayer[] = [];
+
+        for (const id of prevOrder) {
+          const oldChanged = changedPrev.get(id);
+          if (oldChanged) {
+            restoredLayers.push(cloneLayerRefSafe(oldChanged));
+          } else {
+            const removed = removedPrev.get(id);
+            if (removed) {
+              restoredLayers.push(cloneLayerRefSafe(removed));
+            } else {
+              const existing = currentById.get(id);
+              if (existing) restoredLayers.push(existing);
+            }
+          }
+        }
+
+        return {
+          layers: orderChanged || changedPrev.size > 0 || removedPrev.size > 0 || addedIds.size > 0
+            ? restoredLayers
+            : current.layers,
+          selectedLayerId: prevSelected,
+          output: prevOutput ? { ...prevOutput } : current.output,
+          activePresetId: prevPreset,
+        };
+      },
+      redo(current: WorkspaceHistorySnapshot): WorkspaceHistorySnapshot {
+        const currentById = new Map(current.layers.map((l) => [l.id, l]));
+        const updatedLayers: WatermarkLayer[] = [];
+
+        for (const id of nextOrder) {
+          const newLayer = changedNext.get(id);
+          if (newLayer) {
+            updatedLayers.push(cloneLayerRefSafe(newLayer));
+          } else {
+            const existing = currentById.get(id);
+            if (existing) updatedLayers.push(existing);
+          }
+        }
+
+        return {
+          layers: orderChanged || changedNext.size > 0 || removedPrev.size > 0 || addedIds.size > 0
+            ? updatedLayers
+            : current.layers,
+          selectedLayerId: nextSelected,
+          output: nextOutput ? { ...nextOutput } : current.output,
+          activePresetId: nextPreset,
+        };
+      },
+    };
+  },
+};

@@ -1,11 +1,16 @@
+import { putStoredAsset } from './storage';
 import {
   BatchItemStatus,
   CustomFontRecord,
+  ImageCropRect,
   ImageWatermarkLayer,
   LayerHitBox,
   OutputSettings,
+  QuarterRotation,
   TextWatermarkLayer,
   WatermarkLayer,
+  formatBatchFilename,
+  normalizeCropRect,
 } from './layersEngine';
 import {
   hasLoadedFontKey,
@@ -14,29 +19,57 @@ import {
   restoreCustomFonts,
 } from './fontLoader';
 import {
+  Canvas2DContext,
   DrawableImageSource,
+  ImageSourceTransform,
   PreviewOverlayOptions,
   RenderResult,
   applyLiveLayerOverride,
   computeCompositeRenderSizing,
   drawPreviewSelectionOverlay,
   drawSingleWatermarkLayer,
+  drawTransformedImageSource,
   renderCompositeSceneToContext,
   resolveWorkspaceCanvasBounds,
 } from './canvasDrawCore';
-import { buildCompositeFilename, getMimeType, supportsTransparency } from './watermarkEngine';
+import { svgTextToSafeDataUrl } from './svgSanitizer';
+import { getMimeType, supportsTransparency } from './watermarkEngine';
 
 export type { PreviewOverlayOptions, RenderResult };
 
 export interface UploadedPhoto {
   id: string;
   name: string;
-  url: string;
-  thumbUrl: string;
+  url: string; // Full-resolution ObjectURL for final high-res export
+  previewUrl: string; // Downsampled <= 1400px ObjectURL for responsive preview
+  thumbUrl: string; // Compact 96px ObjectURL for filmstrip queue
   width: number;
   height: number;
+  crop?: ImageCropRect;
+  sourceRotation?: QuarterRotation;
   status?: BatchItemStatus;
   error?: string;
+}
+
+export const SUPPORTED_IMAGE_ACCEPT =
+  'image/png,image/svg+xml,image/jpeg,image/webp,image/avif,image/gif,.png,.svg,.jpg,.jpeg,.webp,.avif,.gif';
+
+const SUPPORTED_IMAGE_MIME_SET = new Set([
+  'image/png',
+  'image/svg+xml',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/avif',
+  'image/gif',
+]);
+
+const SUPPORTED_IMAGE_EXT_RE = /\.(png|svg|jpe?g|webp|avif|gif)$/i;
+
+export function isSupportedImageFile(file: File): boolean {
+  const mime = (file.type || '').toLowerCase();
+  if (SUPPORTED_IMAGE_MIME_SET.has(mime)) return true;
+  return SUPPORTED_IMAGE_EXT_RE.test(file.name);
 }
 
 const MAX_IMAGE_CACHE_SIZE = 40;
@@ -91,18 +124,142 @@ export function loadImageElement(src: string): Promise<HTMLImageElement> {
     const img = new Image();
     img.onload = () => {
       pendingImageLoads.delete(src);
+      const nw = img.naturalWidth || img.width;
+      const nh = img.naturalHeight || img.height;
+      if (nw <= 0 || nh <= 0) {
+        reject(new Error('圖片尺寸異常或檔案已損毀'));
+        return;
+      }
       setCachedImageLru(src, img);
       resolve(img);
     };
     img.onerror = () => {
       pendingImageLoads.delete(src);
-      reject(new Error('無法載入圖片'));
+      reject(new Error('圖片無法解碼，可能格式不支援或檔案已損毀'));
     };
     img.src = src;
   });
 
   pendingImageLoads.set(src, promise);
   return promise;
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('無法讀取圖片內容'));
+    };
+    reader.onerror = () => reject(new Error('無法讀取圖片檔案'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function sanitizeAndLoadLogoFile(file: File): Promise<{
+  assetId: string;
+  dataUrl: string;
+  naturalWidth: number;
+  naturalHeight: number;
+  warnings: string[];
+}> {
+  if (!isSupportedImageFile(file)) {
+    throw new Error('僅支援 PNG、SVG、JPG、WebP、AVIF 或 GIF 圖片格式');
+  }
+  if (file.size === 0) {
+    throw new Error('圖片檔案內容為空或已損毀');
+  }
+
+  const isSvg =
+    file.type.toLowerCase() === 'image/svg+xml' || /\.svg$/i.test(file.name);
+
+  let dataUrl: string;
+  let warnings: string[] = [];
+
+  if (isSvg) {
+    const rawSvg = await file.text();
+    const sanitized = svgTextToSafeDataUrl(rawSvg);
+    dataUrl = sanitized.dataUrl;
+    warnings = sanitized.warnings;
+  } else {
+    dataUrl = await readFileAsDataUrl(file);
+  }
+
+  const img = await loadImageElement(dataUrl);
+  const naturalWidth = Math.max(1, img.naturalWidth || img.width || 300);
+  const naturalHeight = Math.max(1, img.naturalHeight || img.height || 300);
+  const assetId = `asset-img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+
+  try {
+    putStoredAsset({
+      id: assetId,
+      kind: 'image',
+      name: file.name,
+      mimeType: isSvg ? 'image/svg+xml' : file.type || 'image/png',
+      dataUrl,
+      byteSize: dataUrl.length,
+      createdAt: Date.now(),
+    });
+  } catch {
+    // Caller continues even if LocalStorage quota warns
+  }
+
+  return {
+    assetId,
+    dataUrl,
+    naturalWidth,
+    naturalHeight,
+    warnings,
+  };
+}
+
+/**
+ * Generates a downsampled preview ObjectURL (<= maxEdge px) for huge photos
+ * so canvas dragging & UI interactions stay at 60fps, while preserving full-res `photo.url` for final export.
+ */
+export async function createDownsampledPreviewUrl(
+  img: HTMLImageElement,
+  fallbackUrl: string,
+  maxEdge = 1400
+): Promise<string> {
+  try {
+    const nw = Math.max(1, img.naturalWidth || img.width);
+    const nh = Math.max(1, img.naturalHeight || img.height);
+    if (Math.max(nw, nh) <= maxEdge) {
+      return fallbackUrl;
+    }
+
+    const scale = maxEdge / Math.max(nw, nh);
+    const pw = Math.max(1, Math.round(nw * scale));
+    const ph = Math.max(1, Math.round(nh * scale));
+
+    if (typeof OffscreenCanvas !== 'undefined' && 'convertToBlob' in OffscreenCanvas.prototype) {
+      const offscreen = new OffscreenCanvas(pw, ph);
+      const ctx = offscreen.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(img, 0, 0, pw, ph);
+        const blob = await offscreen.convertToBlob({ type: 'image/png' });
+        offscreen.width = 0;
+        offscreen.height = 0;
+        return URL.createObjectURL(blob);
+      }
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = pw;
+    canvas.height = ph;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return fallbackUrl;
+    ctx.drawImage(img, 0, 0, pw, ph);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), 'image/png')
+    );
+    canvas.width = 0;
+    canvas.height = 0;
+    return blob ? URL.createObjectURL(blob) : fallbackUrl;
+  } catch {
+    return fallbackUrl;
+  }
 }
 
 /**
@@ -143,19 +300,21 @@ export async function preloadLayerAssets(
   layers: WatermarkLayer[]
 ): Promise<Map<string, HTMLImageElement>> {
   const result = new Map<string, HTMLImageElement>();
-  const uniqueUrls = Array.from(
-    new Set(
-      layers
-        .filter((l): l is ImageWatermarkLayer => l.type === 'image' && Boolean(l.imageDataUrl))
-        .map((l) => l.imageDataUrl)
-    )
+  const imageLayers = layers.filter(
+    (l): l is ImageWatermarkLayer => l.type === 'image' && Boolean(l.imageDataUrl)
   );
+  const uniqueUrls = Array.from(new Set(imageLayers.map((l) => l.imageDataUrl)));
 
   await Promise.all(
     uniqueUrls.map(async (url) => {
       try {
         const el = await loadImageElement(url);
         result.set(url, el);
+        for (const layer of imageLayers) {
+          if (layer.imageDataUrl === url && layer.imageAssetId) {
+            result.set(layer.imageAssetId, el);
+          }
+        }
       } catch {
         // Ignore individual broken layer image
       }
@@ -205,16 +364,38 @@ export async function ensureAllLayerFontsLoaded(
   }
 }
 
+type BufferSurface = HTMLCanvasElement | OffscreenCanvas;
+
+function createBufferSurface(): BufferSurface {
+  if (typeof OffscreenCanvas !== 'undefined') {
+    return new OffscreenCanvas(1, 1);
+  }
+  return document.createElement('canvas');
+}
+
+function getLayerRenderSignature(layer: WatermarkLayer): string {
+  const base = `${layer.id}|${layer.type}|${layer.visible}|${layer.opacity}|${layer.angle}|${layer.mode}|${layer.position}|${layer.isFreePosition}|${layer.xNorm}|${layer.yNorm}|${layer.margin}|${layer.spacing}`;
+  if (layer.type === 'text') {
+    return `${base}|${layer.text}|${layer.fontSize}|${layer.color}|${layer.fontStyle}|${layer.fontWeight}|${layer.customFontId ?? ''}|${layer.letterSpacing}|${layer.strokeWidth}|${layer.strokeColor}|${layer.shadowEnabled}`;
+  }
+  if (layer.type === 'image') {
+    const crop = normalizeCropRect(layer.crop);
+    return `${base}|${layer.imageAssetId ?? layer.imageName}|${layer.imageDataUrl.length}|${layer.size}|${layer.sourceRotation ?? 0}|${crop.x},${crop.y},${crop.width},${crop.height}`;
+  }
+  return `${base}|${layer.content}|${layer.size}|${layer.foregroundColor}|${layer.backgroundColor}|${layer.quietZone}`;
+}
+
 /**
  * Standalone incremental Canvas Renderer Engine (P0/P3):
- * - Caches static base scene + below/above layer split buffers offscreen
- * - Separates watermark scene rendering from selection overlay drawing
- * - Supports live ref-based drag/resize overrides with zero React state churn
+ * - Prefers OffscreenCanvas offscreen buffers when supported (HTMLCanvasElement fallback)
+ * - Caches static base scene + below/above layer split buffers
+ * - Separates preview resolution from full-resolution final export
+ * - Eliminates JSON.stringify cache key overhead
  */
 export class CanvasPreviewEngine {
-  private sceneCanvas: HTMLCanvasElement;
-  private belowCanvas: HTMLCanvasElement;
-  private aboveCanvas: HTMLCanvasElement;
+  private sceneCanvas: BufferSurface;
+  private belowCanvas: BufferSurface;
+  private aboveCanvas: BufferSurface;
 
   private lastSceneKey = '';
   private cachedSceneHitBoxes: LayerHitBox[] = [];
@@ -225,9 +406,9 @@ export class CanvasPreviewEngine {
   private cachedDragSuffixHitBoxes: LayerHitBox[] = [];
 
   constructor() {
-    this.sceneCanvas = document.createElement('canvas');
-    this.belowCanvas = document.createElement('canvas');
-    this.aboveCanvas = document.createElement('canvas');
+    this.sceneCanvas = createBufferSurface();
+    this.belowCanvas = createBufferSurface();
+    this.aboveCanvas = createBufferSurface();
   }
 
   public invalidate(): void {
@@ -251,7 +432,14 @@ export class CanvasPreviewEngine {
     output: OutputSettings;
     customFonts: CustomFontRecord[];
     assetsMap: Map<string, HTMLImageElement>;
-    photo?: { url: string; element: HTMLImageElement } | null;
+    photo?: {
+      url: string;
+      element: HTMLImageElement;
+      fullWidth?: number;
+      fullHeight?: number;
+      crop?: ImageCropRect;
+      sourceRotation?: QuarterRotation;
+    } | null;
     overlay?: PreviewOverlayOptions;
     liveOverrides?: Map<string, Partial<WatermarkLayer>>;
     dragLayerId?: string | null;
@@ -277,10 +465,16 @@ export class CanvasPreviewEngine {
       return { width: 1024, height: 768, hitBoxes: [] };
     }
 
-    const customFontSig = customFonts.map((f) => f.id).join(',');
+    const customFontSig = customFonts.map((f) => `${f.id}:${f.status ?? 'loaded'}`).join(',');
     const outputSig = `${output.canvasPreset}|${output.customWidth}|${output.customHeight}|${output.format}`;
+    const photoCrop = normalizeCropRect(photo?.crop);
+    const photoTransform: ImageSourceTransform | undefined = photo
+      ? { crop: photo.crop, sourceRotation: photo.sourceRotation ?? 0 }
+      : undefined;
+    const photoSig = photo
+      ? `${photo.url}|${photo.fullWidth ?? 0}x${photo.fullHeight ?? 0}|${photo.sourceRotation ?? 0}|${photoCrop.x},${photoCrop.y},${photoCrop.width},${photoCrop.height}`
+      : 'none';
 
-    // Determine canvas pixel dimensions & render scale
     let drawW: number;
     let drawH: number;
     let exportWidth: number;
@@ -289,10 +483,10 @@ export class CanvasPreviewEngine {
 
     if (photo) {
       const sizing = computeCompositeRenderSizing(
-        photo.element.naturalWidth || photo.element.width,
-        photo.element.naturalHeight || photo.element.height,
+        photo.fullWidth ?? (photo.element.naturalWidth || photo.element.width),
+        photo.fullHeight ?? (photo.element.naturalHeight || photo.element.height),
         output,
-        { minPreviewDimension, maxPreviewDimension }
+        { minPreviewDimension, maxPreviewDimension, photoTransform }
       );
       drawW = sizing.drawWidth;
       drawH = sizing.drawHeight;
@@ -316,14 +510,13 @@ export class CanvasPreviewEngine {
     const activeOverrideLayerId =
       dragLayerId && liveOverrides?.has(dragLayerId) ? dragLayerId : null;
 
-    // Fast incremental drag/resize path: reuse offscreen below/above layer buffers
     if (activeOverrideLayerId) {
       const dragIdx = layers.findIndex((l) => l.id === activeOverrideLayerId);
       if (dragIdx !== -1) {
         const staticLayersSig = layers
-          .map((l, idx) => (idx === dragIdx ? `DRAG:${l.id}` : JSON.stringify(l)))
-          .join('|');
-        const dragKey = `${photo?.url ?? 'none'}|${drawW}x${drawH}|${outputSig}|${customFontSig}|${assetsMap.size}|${staticLayersSig}`;
+          .map((l, idx) => (idx === dragIdx ? `DRAG:${l.id}` : getLayerRenderSignature(l)))
+          .join('||');
+        const dragKey = `${photoSig}|${drawW}x${drawH}|${outputSig}|${customFontSig}|${assetsMap.size}|${staticLayersSig}`;
 
         if (this.lastDragKey !== dragKey) {
           this.rebuildIncrementalDragBuffers({
@@ -336,6 +529,7 @@ export class CanvasPreviewEngine {
             customFonts,
             assetsMap,
             photoElement: photo?.element,
+            photoTransform,
           });
           this.lastDragKey = dragKey;
         }
@@ -343,7 +537,7 @@ export class CanvasPreviewEngine {
         targetCtx.save();
         targetCtx.setTransform(1, 0, 0, 1, 0, 0);
         targetCtx.clearRect(0, 0, drawW, drawH);
-        targetCtx.drawImage(this.belowCanvas, 0, 0);
+        targetCtx.drawImage(this.belowCanvas as CanvasImageSource, 0, 0);
 
         const activeLayer = applyLiveLayerOverride(layers[dragIdx], liveOverrides);
         const activeHitBox = drawSingleWatermarkLayer(
@@ -356,7 +550,7 @@ export class CanvasPreviewEngine {
           scaleFactor
         );
 
-        targetCtx.drawImage(this.aboveCanvas, 0, 0);
+        targetCtx.drawImage(this.aboveCanvas as CanvasImageSource, 0, 0);
 
         const combinedHitBoxes = [
           ...this.cachedDragPrefixHitBoxes,
@@ -374,15 +568,15 @@ export class CanvasPreviewEngine {
       }
     }
 
-    // Standard / Selection-only path: cache entire scene offscreen when layer data is unchanged
-    const sceneKey = `${photo?.url ?? 'none'}|${drawW}x${drawH}|${outputSig}|${customFontSig}|${assetsMap.size}|${JSON.stringify(layers)}`;
+    const allLayersSig = layers.map(getLayerRenderSignature).join('||');
+    const sceneKey = `${photoSig}|${drawW}x${drawH}|${outputSig}|${customFontSig}|${assetsMap.size}|${allLayersSig}`;
 
     if (this.lastSceneKey !== sceneKey) {
       if (this.sceneCanvas.width !== drawW || this.sceneCanvas.height !== drawH) {
         this.sceneCanvas.width = drawW;
         this.sceneCanvas.height = drawH;
       }
-      const sceneCtx = this.sceneCanvas.getContext('2d');
+      const sceneCtx = this.sceneCanvas.getContext('2d') as Canvas2DContext | null;
       if (sceneCtx) {
         if (photo) {
           this.cachedSceneHitBoxes = renderCompositeSceneToContext(
@@ -394,7 +588,9 @@ export class CanvasPreviewEngine {
             layers,
             output,
             customFonts,
-            assetsMap
+            assetsMap,
+            undefined,
+            photoTransform
           );
         } else {
           sceneCtx.save();
@@ -428,7 +624,7 @@ export class CanvasPreviewEngine {
     targetCtx.save();
     targetCtx.setTransform(1, 0, 0, 1, 0, 0);
     targetCtx.clearRect(0, 0, drawW, drawH);
-    targetCtx.drawImage(this.sceneCanvas, 0, 0);
+    targetCtx.drawImage(this.sceneCanvas as CanvasImageSource, 0, 0);
     drawPreviewSelectionOverlay(
       targetCtx,
       drawW,
@@ -455,6 +651,7 @@ export class CanvasPreviewEngine {
     customFonts: CustomFontRecord[];
     assetsMap: Map<string, HTMLImageElement>;
     photoElement?: HTMLImageElement;
+    photoTransform?: ImageSourceTransform;
   }): void {
     const {
       layers,
@@ -466,6 +663,7 @@ export class CanvasPreviewEngine {
       customFonts,
       assetsMap,
       photoElement,
+      photoTransform,
     } = params;
 
     if (this.belowCanvas.width !== drawW || this.belowCanvas.height !== drawH) {
@@ -477,8 +675,8 @@ export class CanvasPreviewEngine {
       this.aboveCanvas.height = drawH;
     }
 
-    const belowCtx = this.belowCanvas.getContext('2d');
-    const aboveCtx = this.aboveCanvas.getContext('2d');
+    const belowCtx = this.belowCanvas.getContext('2d') as Canvas2DContext | null;
+    const aboveCtx = this.aboveCanvas.getContext('2d') as Canvas2DContext | null;
     const prefixBoxes: LayerHitBox[] = [];
     const suffixBoxes: LayerHitBox[] = [];
 
@@ -491,7 +689,15 @@ export class CanvasPreviewEngine {
         belowCtx.fillRect(0, 0, drawW, drawH);
       }
       if (photoElement) {
-        belowCtx.drawImage(photoElement, 0, 0, drawW, drawH);
+        drawTransformedImageSource(
+          belowCtx,
+          photoElement,
+          drawW / 2,
+          drawH / 2,
+          drawW,
+          drawH,
+          photoTransform
+        );
       }
       for (let i = 0; i < dragIdx; i += 1) {
         const hb = drawSingleWatermarkLayer(
@@ -596,6 +802,7 @@ export function renderCompositeWorkspaceToCanvas(
   options?: PreviewOverlayOptions & {
     maxPreviewDimension?: number;
     minPreviewDimension?: number;
+    photoTransform?: ImageSourceTransform;
   }
 ): RenderResult {
   const ctx = canvas.getContext('2d');
@@ -624,7 +831,9 @@ export function renderCompositeWorkspaceToCanvas(
     layers,
     output,
     customFonts,
-    assetsMap
+    assetsMap,
+    undefined,
+    options?.photoTransform
   );
 
   drawPreviewSelectionOverlay(ctx, sizing.drawWidth, sizing.drawHeight, hitBoxes, options);
@@ -694,6 +903,7 @@ export async function exportCompositeWorkspaceBlob(
   width: number;
   height: number;
 }> {
+  // Always load original full-resolution `photo.url` for final exports
   const [image, assetsMap] = await Promise.all([
     loadImageElement(photo.url),
     preloadedAssets ? Promise.resolve(preloadedAssets) : preloadLayerAssets(layers),
@@ -707,7 +917,13 @@ export async function exportCompositeWorkspaceBlob(
       layers,
       output,
       customFonts,
-      assetsMap
+      assetsMap,
+      {
+        photoTransform: {
+          crop: photo.crop,
+          sourceRotation: photo.sourceRotation ?? 0,
+        },
+      }
     );
     const blob = await canvasToBlob(offscreen, output.format, output.quality);
     return { blob, width: rendered.width, height: rendered.height };
@@ -721,7 +937,6 @@ async function imageElementToBitmap(img: HTMLImageElement): Promise<ImageBitmap>
   try {
     return await createImageBitmap(img);
   } catch {
-    // Fallback for SVGs where direct createImageBitmap fails: rasterize via tiny canvas
     const w = Math.max(1, img.naturalWidth || img.width || 512);
     const h = Math.max(1, img.naturalHeight || img.height || 512);
     const c = document.createElement('canvas');
@@ -740,12 +955,39 @@ async function imageElementToBitmap(img: HTMLImageElement): Promise<ImageBitmap>
   }
 }
 
-async function exportBatchWithWorker(params: {
-  photos: UploadedPhoto[];
-  layers: WatermarkLayer[];
-  output: OutputSettings;
-  customFonts: CustomFontRecord[];
-  assetsMap: Map<string, HTMLImageElement>;
+function makeUniqueZipFilename(
+  usedNames: Set<string>,
+  pattern: string,
+  originalName: string,
+  index: number,
+  format: OutputSettings['format'],
+  timestamp: number
+): string {
+  let filename = formatBatchFilename(pattern, {
+    originalName,
+    index,
+    format,
+    timestamp,
+  });
+  if (usedNames.has(filename)) {
+    const dotIdx = filename.lastIndexOf('.');
+    const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
+    const ext = dotIdx > 0 ? filename.slice(dotIdx) : '';
+    let counter = 2;
+    while (usedNames.has(`${stem}-${counter}${ext}`)) {
+      counter += 1;
+    }
+    filename = `${stem}-${counter}${ext}`;
+  }
+  usedNames.add(filename);
+  return filename;
+}
+
+export interface BatchExportOptions {
+  concurrency?: 1 | 2 | 3 | 4;
+  filenamePattern?: string;
+  zipChunkSize?: number; // 0 = single zip
+  onlyPhotoIds?: Set<string>;
   signal?: AbortSignal;
   onProgress?: (
     photoId: string,
@@ -754,149 +996,148 @@ async function exportBatchWithWorker(params: {
     totalCount: number,
     error?: string
   ) => void;
-}): Promise<{ zipBlob: Blob; successCount: number; failCount: number }> {
-  const { photos, layers, output, customFonts, assetsMap, signal, onProgress } = params;
+}
 
-  const worker = new Worker(
-    new URL('../workers/batchExport.worker.ts', import.meta.url),
-    { type: 'module' }
-  );
+export interface BatchExportResult {
+  zipBlobs: { blob: Blob; filename: string; itemCount: number }[];
+  successCount: number;
+  failCount: number;
+  cancelledCount: number;
+}
 
-  let successCount = 0;
-  let failCount = 0;
+class WorkerRenderSlot {
+  private worker: Worker;
 
-  try {
+  constructor() {
+    this.worker = new Worker(
+      new URL('../workers/batchExport.worker.ts', import.meta.url),
+      { type: 'module' }
+    );
+  }
+
+  public async init(params: {
+    layers: WatermarkLayer[];
+    output: OutputSettings;
+    customFonts: CustomFontRecord[];
+    assetsMap: Map<string, HTMLImageElement>;
+    signal?: AbortSignal;
+  }): Promise<void> {
+    const { layers, output, customFonts, assetsMap, signal } = params;
     const logoEntries: { url: string; bitmap: ImageBitmap }[] = [];
     for (const [url, img] of assetsMap.entries()) {
       const bitmap = await imageElementToBitmap(img);
       logoEntries.push({ url, bitmap });
     }
 
-    const waitForMessage = <T extends { type: string }>(
-      matcher: (msg: T) => boolean
-    ): Promise<T> =>
-      new Promise<T>((resolve, reject) => {
-        const onAbort = () => {
-          worker.postMessage({ type: 'cancel' });
-          reject(new DOMException('批次處理已取消', 'AbortError'));
-        };
-        if (signal?.aborted) {
-          onAbort();
-          return;
-        }
-        signal?.addEventListener('abort', onAbort, { once: true });
-
-        const onMessage = (ev: MessageEvent<T>) => {
-          if (matcher(ev.data)) {
-            cleanup();
-            resolve(ev.data);
-          } else if (ev.data.type === 'fatal-error') {
-            cleanup();
-            reject(
-              new Error((ev.data as unknown as { error?: string }).error || 'Worker 錯誤')
-            );
-          }
-        };
-        const onError = (err: ErrorEvent) => {
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+        this.worker.removeEventListener('message', onMessage);
+        this.worker.removeEventListener('error', onError);
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(new DOMException('批次處理已取消', 'AbortError'));
+      };
+      const onMessage = (ev: MessageEvent<{ type: string }>) => {
+        if (ev.data.type === 'ready') {
           cleanup();
-          reject(new Error(err.message || 'Worker 執行失敗'));
-        };
-        const cleanup = () => {
-          signal?.removeEventListener('abort', onAbort);
-          worker.removeEventListener('message', onMessage);
-          worker.removeEventListener('error', onError);
-        };
-        worker.addEventListener('message', onMessage);
-        worker.addEventListener('error', onError);
-      });
-
-    const readyPromise = waitForMessage<{ type: string }>((m) => m.type === 'ready');
-    worker.postMessage(
-      {
-        type: 'init',
-        layers,
-        output,
-        customFonts,
-        logos: logoEntries,
-      },
-      logoEntries.map((l) => l.bitmap)
-    );
-    await readyPromise;
-
-    for (const photo of photos) {
+          resolve();
+        }
+      };
+      const onError = (err: ErrorEvent) => {
+        cleanup();
+        reject(new Error(err.message || 'Worker 初始化失敗'));
+      };
       if (signal?.aborted) {
-        throw new DOMException('批次處理已取消', 'AbortError');
+        onAbort();
+        return;
       }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.worker.addEventListener('message', onMessage);
+      this.worker.addEventListener('error', onError);
+      this.worker.postMessage(
+        {
+          type: 'init',
+          layers,
+          output,
+          customFonts,
+          logos: logoEntries,
+        },
+        logoEntries.map((l) => l.bitmap)
+      );
+    });
+  }
 
-      onProgress?.(photo.id, 'processing', successCount + failCount, photos.length);
-
-      try {
-        const response = await fetch(photo.url, { signal });
-        const blob = await response.blob();
-        const photoBitmap = await createImageBitmap(blob);
-
-        const resultPromise = waitForMessage<{
+  public processPhoto(
+    photo: UploadedPhoto,
+    index: number,
+    bitmap: ImageBitmap,
+    signal?: AbortSignal
+  ): Promise<ArrayBuffer> {
+    return new Promise<ArrayBuffer>((resolve, reject) => {
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+        this.worker.removeEventListener('message', onMessage);
+        this.worker.removeEventListener('error', onError);
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(new DOMException('批次處理已取消', 'AbortError'));
+      };
+      const onMessage = (
+        ev: MessageEvent<{
           type: string;
           photoId?: string;
+          buffer?: ArrayBuffer;
           error?: string;
-        }>((m) => (m.type === 'photo-done' || m.type === 'photo-error') && m.photoId === photo.id);
-
-        worker.postMessage(
-          {
-            type: 'process',
-            photoId: photo.id,
-            name: photo.name,
-            bitmap: photoBitmap,
-          },
-          [photoBitmap]
-        );
-
-        const result = await resultPromise;
-        if (result.type === 'photo-done') {
-          successCount += 1;
-          onProgress?.(photo.id, 'success', successCount + failCount, photos.length);
-        } else {
-          failCount += 1;
-          onProgress?.(
-            photo.id,
-            'error',
-            successCount + failCount,
-            photos.length,
-            result.error || '處理失敗'
-          );
+        }>
+      ) => {
+        if (ev.data.photoId !== photo.id) return;
+        if (ev.data.type === 'photo-done' && ev.data.buffer) {
+          cleanup();
+          resolve(ev.data.buffer);
+        } else if (ev.data.type === 'photo-error') {
+          cleanup();
+          reject(new Error(ev.data.error || '圖片渲染失敗'));
         }
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          throw err;
-        }
-        failCount += 1;
-        onProgress?.(
-          photo.id,
-          'error',
-          successCount + failCount,
-          photos.length,
-          err instanceof Error ? err.message : '處理失敗'
-        );
+      };
+      const onError = (err: ErrorEvent) => {
+        cleanup();
+        reject(new Error(err.message || 'Worker 執行失敗'));
+      };
+
+      if (signal?.aborted) {
+        bitmap.close();
+        onAbort();
+        return;
       }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.worker.addEventListener('message', onMessage);
+      this.worker.addEventListener('error', onError);
+
+      this.worker.postMessage(
+        {
+          type: 'process',
+          photoId: photo.id,
+          name: photo.name,
+          index,
+          bitmap,
+          crop: photo.crop,
+          sourceRotation: photo.sourceRotation ?? 0,
+        },
+        [bitmap]
+      );
+    });
+  }
+
+  public dispose(): void {
+    try {
+      this.worker.postMessage({ type: 'dispose' });
+    } catch {
+      // Ignore
     }
-
-    if (signal?.aborted) {
-      throw new DOMException('批次處理已取消', 'AbortError');
-    }
-
-    const donePromise = waitForMessage<{ type: 'done'; zipBuffer: ArrayBuffer }>(
-      (m) => m.type === 'done'
-    );
-    worker.postMessage({ type: 'finalize' });
-    const doneMsg = await donePromise;
-
-    return {
-      zipBlob: new Blob([doneMsg.zipBuffer], { type: 'application/zip' }),
-      successCount,
-      failCount,
-    };
-  } finally {
-    worker.terminate();
+    this.worker.terminate();
   }
 }
 
@@ -905,113 +1146,229 @@ export async function exportBatchWorkspaceZip(
   layers: WatermarkLayer[],
   output: OutputSettings,
   customFonts: CustomFontRecord[] = [],
-  onProgress?: (
-    photoId: string,
-    status: BatchItemStatus,
-    completedCount: number,
-    totalCount: number,
-    error?: string
-  ) => void,
-  signal?: AbortSignal
-): Promise<{ zipBlob: Blob; successCount: number; failCount: number }> {
+  options: BatchExportOptions = {}
+): Promise<BatchExportResult> {
+  const {
+    concurrency = 2,
+    filenamePattern = '{name}-watermarked',
+    zipChunkSize = 0,
+    onlyPhotoIds,
+    signal,
+    onProgress,
+  } = options;
+
+  const targetList = photos
+    .map((photo, originalIndex) => ({ photo, originalIndex }))
+    .filter(({ photo }) => !onlyPhotoIds || onlyPhotoIds.has(photo.id));
+
+  if (targetList.length === 0) {
+    return { zipBlobs: [], successCount: 0, failCount: 0, cancelledCount: 0 };
+  }
+
   const [assetsMap] = await Promise.all([
     preloadLayerAssets(layers),
     ensureAllLayerFontsLoaded(layers, customFonts),
   ]);
 
   if (signal?.aborted) {
+    for (const { photo } of targetList) {
+      onProgress?.(photo.id, 'cancelled', 0, targetList.length);
+    }
     throw new DOMException('批次處理已取消', 'AbortError');
   }
 
-  // Prefer off-main-thread Web Worker + OffscreenCanvas when available
+  const { default: JSZip } = await import('jszip');
+  const batchTimestamp = Date.now();
+  const effectiveConcurrency = Math.min(
+    4,
+    Math.max(1, Math.min(concurrency, targetList.length))
+  );
+
   const supportsWorkerBatch =
     typeof Worker !== 'undefined' &&
     typeof OffscreenCanvas !== 'undefined' &&
     typeof createImageBitmap === 'function' &&
     'convertToBlob' in OffscreenCanvas.prototype;
 
+  const workers: WorkerRenderSlot[] = [];
   if (supportsWorkerBatch) {
     try {
-      return await exportBatchWithWorker({
-        photos,
-        layers,
-        output,
-        customFonts,
-        assetsMap,
-        signal,
-        onProgress,
-      });
+      for (let i = 0; i < effectiveConcurrency; i += 1) {
+        const slot = new WorkerRenderSlot();
+        await slot.init({ layers, output, customFonts, assetsMap, signal });
+        workers.push(slot);
+      }
     } catch (err) {
+      workers.forEach((w) => w.dispose());
+      workers.length = 0;
       if (err instanceof DOMException && err.name === 'AbortError') {
         throw err;
       }
-      // Fall back cleanly to chunked main-thread export if Worker environment blocks execution
     }
   }
 
-  // Lazy-load JSZip only when needed (P2)
-  const { default: JSZip } = await import('jszip');
-  const zip = new JSZip();
-  const usedNames = new Set<string>();
+  let nextCursor = 0;
   let successCount = 0;
   let failCount = 0;
+  const startedPhotoIds = new Set<string>();
 
-  for (let i = 0; i < photos.length; i += 1) {
-    if (signal?.aborted) {
-      throw new DOMException('批次處理已取消', 'AbortError');
-    }
+  let currentZip = new JSZip();
+  let currentZipCount = 0;
+  let currentUsedNames = new Set<string>();
+  const zipBlobs: { blob: Blob; filename: string; itemCount: number }[] = [];
+  let partNumber = 1;
 
-    const photo = photos[i];
-    onProgress?.(photo.id, 'processing', successCount + failCount, photos.length);
+  const flushCurrentZip = async (isFinal: boolean) => {
+    if (currentZipCount === 0) return;
+    const blob = await currentZip.generateAsync({
+      type: 'blob',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 3 },
+    });
+    const isMultiPart = zipChunkSize > 0 && (zipBlobs.length > 0 || !isFinal);
+    const filename = isMultiPart
+      ? `watermarked-photos-part${partNumber}.zip`
+      : `watermarked-photos-${successCount}.zip`;
+    zipBlobs.push({ blob, filename, itemCount: currentZipCount });
+    partNumber += 1;
+    currentZip = new JSZip();
+    currentZipCount = 0;
+    currentUsedNames = new Set<string>();
+  };
 
-    try {
-      const { blob } = await exportCompositeWorkspaceBlob(
-        photo,
-        layers,
-        output,
-        customFonts,
-        assetsMap
+  // Serialize zip appending so parallel workers do not collide on filename deduplication or JSZip chunks
+  let appendChain = Promise.resolve();
+
+  const enqueueFileToZip = (
+    photoName: string,
+    index: number,
+    data: ArrayBuffer | Blob
+  ): Promise<void> => {
+    appendChain = appendChain.then(async () => {
+      const filename = makeUniqueZipFilename(
+        currentUsedNames,
+        filenamePattern,
+        photoName,
+        index,
+        output.format,
+        batchTimestamp
       );
-      let filename = buildCompositeFilename(photo.name, output.format);
-
-      if (usedNames.has(filename)) {
-        const dotIdx = filename.lastIndexOf('.');
-        const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
-        const ext = dotIdx > 0 ? filename.slice(dotIdx) : '';
-        let counter = 2;
-        while (usedNames.has(`${stem}-${counter}${ext}`)) {
-          counter += 1;
-        }
-        filename = `${stem}-${counter}${ext}`;
+      currentZip.file(filename, data);
+      currentZipCount += 1;
+      if (zipChunkSize > 0 && currentZipCount >= zipChunkSize) {
+        await flushCurrentZip(false);
       }
+    });
+    return appendChain;
+  };
 
-      usedNames.add(filename);
-      zip.file(filename, blob);
-      successCount += 1;
-      onProgress?.(photo.id, 'success', successCount + failCount, photos.length);
-    } catch (err) {
-      failCount += 1;
-      onProgress?.(
-        photo.id,
-        'error',
-        successCount + failCount,
-        photos.length,
-        err instanceof Error ? err.message : '處理失敗'
-      );
+  try {
+    const runnerCount = workers.length > 0 ? workers.length : 1;
+
+    const runLane = async (laneIndex: number) => {
+      const workerSlot = workers[laneIndex];
+
+      while (true) {
+        if (signal?.aborted) return;
+        const jobIdx = nextCursor;
+        if (jobIdx >= targetList.length) return;
+        nextCursor += 1;
+
+        const { photo, originalIndex } = targetList[jobIdx];
+        startedPhotoIds.add(photo.id);
+        onProgress?.(
+          photo.id,
+          'processing',
+          successCount + failCount,
+          targetList.length
+        );
+
+        try {
+          if (workerSlot) {
+            const response = await fetch(photo.url, { signal });
+            if (!response.ok) {
+              throw new Error('讀取原始圖片資源失敗');
+            }
+            const srcBlob = await response.blob();
+            const bitmap = await createImageBitmap(srcBlob).catch(() => {
+              throw new Error('圖片格式損毀或無法解碼');
+            });
+            const encodedBuffer = await workerSlot.processPhoto(
+              photo,
+              originalIndex,
+              bitmap,
+              signal
+            );
+            await enqueueFileToZip(photo.name, originalIndex, encodedBuffer);
+          } else {
+            const { blob } = await exportCompositeWorkspaceBlob(
+              photo,
+              layers,
+              output,
+              customFonts,
+              assetsMap
+            );
+            await enqueueFileToZip(photo.name, originalIndex, blob);
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+          }
+
+          successCount += 1;
+          onProgress?.(
+            photo.id,
+            'success',
+            successCount + failCount,
+            targetList.length
+          );
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            onProgress?.(
+              photo.id,
+              'cancelled',
+              successCount + failCount,
+              targetList.length
+            );
+            return;
+          }
+          failCount += 1;
+          onProgress?.(
+            photo.id,
+            'error',
+            successCount + failCount,
+            targetList.length,
+            err instanceof Error ? err.message : '處理失敗'
+          );
+        }
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: runnerCount }, (_, laneIdx) => runLane(laneIdx))
+    );
+    await appendChain;
+
+    if (signal?.aborted) {
+      let cancelledCount = 0;
+      for (const { photo } of targetList) {
+        if (!startedPhotoIds.has(photo.id)) {
+          cancelledCount += 1;
+          onProgress?.(photo.id, 'cancelled', successCount + failCount, targetList.length);
+        }
+      }
+      // If user had already completed items, pack completed chunks before surfacing abort so progress isn't wasted if needed, or clean exit
+      const abortErr = new DOMException('批次處理已取消', 'AbortError');
+      (abortErr as DOMException & { cancelledCount?: number }).cancelledCount = cancelledCount;
+      throw abortErr;
     }
 
-    // Yield to browser UI thread between heavy frames
-    await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-  }
+    await flushCurrentZip(true);
 
-  if (signal?.aborted) {
-    throw new DOMException('批次處理已取消', 'AbortError');
+    return {
+      zipBlobs,
+      successCount,
+      failCount,
+      cancelledCount: 0,
+    };
+  } finally {
+    workers.forEach((w) => w.dispose());
   }
-
-  const zipBlob = await zip.generateAsync({
-    type: 'blob',
-    compression: 'DEFLATE',
-    compressionOptions: { level: 3 },
-  });
-  return { zipBlob, successCount, failCount };
 }

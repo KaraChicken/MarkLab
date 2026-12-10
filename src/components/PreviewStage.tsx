@@ -10,6 +10,7 @@ import {
 } from 'react';
 import { EditableValue } from './EditableValue';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -24,7 +25,9 @@ import {
   Maximize2,
   MoveHorizontal,
   Redo2,
+  RefreshCw,
   RotateCcw,
+  RotateCw,
   SlidersHorizontal,
   Trash2,
   Undo2,
@@ -34,6 +37,7 @@ import {
 } from 'lucide-react';
 import {
   CanvasPreviewEngine,
+  SUPPORTED_IMAGE_ACCEPT,
   UploadedPhoto,
   ensureAllLayerFontsLoaded,
   loadImageElement,
@@ -43,8 +47,10 @@ import {
   BatchItemStatus,
   ComparisonMode,
   CustomFontRecord,
+  ImageCropRect,
   LayerHitBox,
   OutputSettings,
+  QuarterRotation,
   WatermarkLayer,
   clampLogoSize,
   clampQrSize,
@@ -73,6 +79,7 @@ interface PreviewStageProps {
   batchProgress: { completed: number; total: number } | null;
   exportMessage: string | null;
   saveStatus: 'saved' | 'saving';
+  storageError: string | null;
   zoom: number;
   pan: { x: number; y: number };
   canUndo: boolean;
@@ -89,6 +96,8 @@ interface PreviewStageProps {
   onMovePhoto: (index: number, direction: 'left' | 'right') => void;
   onDeletePhoto: (index: number) => void;
   onClearPhotos: () => void;
+  onRotateActivePhoto: () => void;
+  onCropActivePhoto: (ratio: 'full' | '1:1' | '4:3' | '16:9') => void;
   onDimensionsChange: (dims: { width: number; height: number }) => void;
   onSelectLayer: (layerId: string) => void;
   onUpdateLayer: (
@@ -98,7 +107,9 @@ interface PreviewStageProps {
   ) => void;
   onCopyPng: () => Promise<boolean>;
   onExportComposite: () => void;
+  onRetryFailedBatch: () => void;
   onCancelBatch: () => void;
+  onRetryStorageSave: () => void;
   onReset: () => void;
 }
 
@@ -150,6 +161,8 @@ function getStatusLabel(status?: BatchItemStatus): { text: string; className: st
       return { text: '完成', className: 'text-emerald-700' };
     case 'error':
       return { text: '失敗', className: 'text-red-600' };
+    case 'cancelled':
+      return { text: '已取消', className: 'text-slate-500' };
     default:
       return { text: '待處理', className: 'text-slate-500' };
   }
@@ -169,6 +182,7 @@ export function PreviewStage({
   batchProgress,
   exportMessage,
   saveStatus,
+  storageError,
   zoom,
   pan,
   canUndo,
@@ -185,12 +199,16 @@ export function PreviewStage({
   onMovePhoto,
   onDeletePhoto,
   onClearPhotos,
+  onRotateActivePhoto,
+  onCropActivePhoto,
   onDimensionsChange,
   onSelectLayer,
   onUpdateLayer,
   onCopyPng,
   onExportComposite,
+  onRetryFailedBatch,
   onCancelBatch,
+  onRetryStorageSave,
   onReset,
 }: PreviewStageProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -342,10 +360,25 @@ export function PreviewStage({
       engineRef.current = new CanvasPreviewEngine();
     }
 
-    let photoPayload: { url: string; element: HTMLImageElement } | null = null;
+    let photoPayload: {
+      url: string;
+      element: HTMLImageElement;
+      fullWidth: number;
+      fullHeight: number;
+      crop?: ImageCropRect;
+      sourceRotation?: QuarterRotation;
+    } | null = null;
     if (state.isPhotoMode && state.activePhoto) {
-      if (loadedPhotoRef.current?.url === state.activePhoto.url) {
-        photoPayload = loadedPhotoRef.current;
+      const targetPreviewUrl = state.activePhoto.previewUrl || state.activePhoto.url;
+      if (loadedPhotoRef.current?.url === targetPreviewUrl) {
+        photoPayload = {
+          url: targetPreviewUrl,
+          element: loadedPhotoRef.current.element,
+          fullWidth: state.activePhoto.width,
+          fullHeight: state.activePhoto.height,
+          crop: state.activePhoto.crop,
+          sourceRotation: state.activePhoto.sourceRotation,
+        };
       } else {
         return; // Async loader effect will schedule re-render once image resolves
       }
@@ -398,12 +431,13 @@ export function PreviewStage({
       .filter((l) => l.type === 'image')
       .map((l) => l.imageDataUrl)
       .join('|');
-    const fontKeys = customFonts.map((f) => f.id).join('|');
+    const fontKeys = customFonts.map((f) => `${f.id}:${f.status ?? 'loaded'}`).join('|');
     const textKeys = layers
       .filter((l) => l.type === 'text')
       .map((l) => `${l.fontStyle}:${l.fontWeight}:${l.customFontId ?? ''}:${l.text}`)
       .join('|');
-    return `${isPhotoMode ? activePhoto?.url ?? '' : ''}|${imgUrls}|${fontKeys}|${textKeys}`;
+    const activePreviewUrl = activePhoto ? activePhoto.previewUrl || activePhoto.url : '';
+    return `${isPhotoMode ? activePreviewUrl : ''}|${imgUrls}|${fontKeys}|${textKeys}`;
   }, [layers, customFonts, isPhotoMode, activePhoto]);
 
   useEffect(() => {
@@ -417,12 +451,17 @@ export function PreviewStage({
         ensureAllLayerFontsLoaded(layers, customFonts),
       ];
 
-      if (isPhotoMode && activePhoto && loadedPhotoRef.current?.url !== activePhoto.url) {
+      const activePreviewUrl = activePhoto ? activePhoto.previewUrl || activePhoto.url : '';
+      if (
+        isPhotoMode &&
+        activePreviewUrl &&
+        loadedPhotoRef.current?.url !== activePreviewUrl
+      ) {
         tasks.push(
-          loadImageElement(activePhoto.url)
+          loadImageElement(activePreviewUrl)
             .then((el) => {
               if (!cancelled) {
-                loadedPhotoRef.current = { url: activePhoto.url, element: el };
+                loadedPhotoRef.current = { url: activePreviewUrl, element: el };
               }
             })
             .catch(() => {
@@ -797,7 +836,7 @@ export function PreviewStage({
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*"
+            accept={SUPPORTED_IMAGE_ACCEPT}
             multiple
             onChange={handleFileChange}
             className="hidden"
@@ -999,41 +1038,88 @@ export function PreviewStage({
         </div>
       </div>
 
+      {storageError && (
+        <div
+          role="alert"
+          data-testid="storage-error-banner"
+          className="px-3 sm:px-6 py-2 bg-red-50 border-b border-red-200 flex items-center justify-between gap-2 text-xs text-red-700"
+        >
+          <span className="inline-flex items-center gap-1.5 min-w-0">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">{storageError}</span>
+          </span>
+          <button
+            type="button"
+            onClick={onRetryStorageSave}
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-white border border-red-200 rounded hover:bg-red-100 shrink-0 cursor-pointer"
+          >
+            <RefreshCw className="w-3 h-3" aria-hidden="true" />
+            <span>重試儲存</span>
+          </button>
+        </div>
+      )}
+
       {/* Original vs Composite Comparison Bar */}
       {isPhotoMode && activePhoto && (
         <div className="px-3 sm:px-6 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-          <div
-            className="inline-flex items-center gap-1 p-0.5 bg-slate-200/70 rounded-lg"
-            role="group"
-            aria-label="原圖與成品比較模式"
-          >
-            {COMPARISON_OPTIONS.map((opt) => {
-              const active = effectiveComparison === opt.value;
-              return (
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              className="inline-flex items-center gap-1 p-0.5 bg-slate-200/70 rounded-lg"
+              role="group"
+              aria-label="原圖與成品比較模式"
+            >
+              {COMPARISON_OPTIONS.map((opt) => {
+                const active = effectiveComparison === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => onComparisonModeChange(opt.value)}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                      active
+                        ? 'bg-white text-brand-hover font-semibold shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {opt.value === 'side-by-side' && (
+                      <Columns2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    {opt.value === 'slider' && (
+                      <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    {opt.value === 'original' && (
+                      <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="inline-flex items-center gap-1 bg-white border border-slate-200 rounded-lg p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={onRotateActivePhoto}
+                title="旋轉目前照片 90°"
+                className="inline-flex items-center gap-1 px-2 py-1 font-medium text-slate-700 hover:text-brand-hover rounded cursor-pointer"
+              >
+                <RotateCw className="w-3 h-3" aria-hidden="true" />
+                <span>旋轉 ({activePhoto.sourceRotation ?? 0}°)</span>
+              </button>
+              <span aria-hidden="true" className="text-slate-200">|</span>
+              {(['full', '1:1', '16:9'] as const).map((ratio) => (
                 <button
-                  key={opt.value}
+                  key={ratio}
                   type="button"
-                  aria-pressed={active}
-                  onClick={() => onComparisonModeChange(opt.value)}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                    active
-                      ? 'bg-white text-brand-hover font-semibold shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
+                  onClick={() => onCropActivePhoto(ratio)}
+                  className="px-1.5 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded cursor-pointer"
+                  title={`裁切照片比例為 ${ratio === 'full' ? '原比例' : ratio}`}
                 >
-                  {opt.value === 'side-by-side' && (
-                    <Columns2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  )}
-                  {opt.value === 'slider' && (
-                    <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-                  )}
-                  {opt.value === 'original' && (
-                    <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-                  )}
-                  <span>{opt.label}</span>
+                  {ratio === 'full' ? '原比例' : ratio}
                 </button>
-              );
-            })}
+              ))}
+            </div>
           </div>
 
           <div className="flex items-center gap-2 text-xs text-slate-500">
@@ -1094,11 +1180,13 @@ export function PreviewStage({
       >
         {effectiveComparison === 'original' && activePhoto ? (
           <div className="relative w-full max-w-3xl h-[240px] sm:h-[320px] lg:h-[calc(100vh-280px)] flex items-center justify-center rounded-xl border border-slate-300/80 shadow-sm overflow-hidden bg-white p-2">
-            <img
-              src={activePhoto.url}
-              alt={`原圖 ${activePhoto.name}`}
-              className="block w-full h-full object-contain"
-            />
+            {activePhoto.url && (
+              <img
+                src={activePhoto.url}
+                alt={`原圖 ${activePhoto.name}`}
+                className="block w-full h-full object-contain"
+              />
+            )}
             <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-slate-900/80 text-white text-[11px] font-medium">
               原圖
             </span>
@@ -1106,11 +1194,13 @@ export function PreviewStage({
         ) : effectiveComparison === 'side-by-side' && activePhoto ? (
           <div className="w-full max-w-5xl grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
             <div className="relative flex flex-col items-center justify-center rounded-xl border border-slate-300/80 shadow-sm overflow-hidden bg-white p-2">
-              <img
-                src={activePhoto.url}
-                alt={`原圖 ${activePhoto.name}`}
-                className="block w-full h-[190px] sm:h-[260px] lg:h-[calc(100vh-310px)] object-contain rounded"
-              />
+              {activePhoto.url && (
+                <img
+                  src={activePhoto.url}
+                  alt={`原圖 ${activePhoto.name}`}
+                  className="block w-full h-[190px] sm:h-[260px] lg:h-[calc(100vh-310px)] object-contain rounded"
+                />
+              )}
               <span className="mt-1.5 text-xs font-medium text-slate-600">原圖</span>
             </div>
 
@@ -1145,11 +1235,13 @@ export function PreviewStage({
               aria-label="滑動對比畫布"
               className="block max-w-full max-h-[236px] sm:max-h-[316px] lg:max-h-[calc(100vh-286px)] w-auto h-auto object-contain"
             />
-            <img
-              src={activePhoto.url}
-              alt={`原圖對照 ${activePhoto.name}`}
-              className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none [clip-path:inset(0_calc(100%-var(--split-pct,50%))_0_0)]"
-            />
+            {activePhoto.url && (
+              <img
+                src={activePhoto.url}
+                alt={`原圖對照 ${activePhoto.name}`}
+                className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none [clip-path:inset(0_calc(100%-var(--split-pct,50%))_0_0)]"
+              />
+            )}
             <span className="absolute top-2.5 left-2.5 z-20 px-2 py-0.5 rounded bg-slate-900/75 text-white text-[11px] font-medium pointer-events-none">
               原圖
             </span>
@@ -1255,15 +1347,31 @@ export function PreviewStage({
               )}
             </div>
 
-            <button
-              type="button"
-              disabled={isExportingComposite}
-              onClick={onClearPhotos}
-              className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-red-600 disabled:opacity-40 transition-colors cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>全部清空</span>
-            </button>
+            <div className="inline-flex items-center gap-2.5">
+              {photos.some((p) => p.status === 'error') && !isExportingComposite && (
+                <button
+                  type="button"
+                  data-testid="retry-failed-batch"
+                  onClick={onRetryFailedBatch}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-brand-hover bg-brand-soft hover:bg-brand/15 rounded-md transition-colors cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                  <span>
+                    重試失敗 ({photos.filter((p) => p.status === 'error').length})
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={isExportingComposite}
+                onClick={onClearPhotos}
+                className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-red-600 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>全部清空</span>
+              </button>
+            </div>
           </div>
 
           <div className="flex items-center gap-2 overflow-x-auto pb-1">
@@ -1274,9 +1382,11 @@ export function PreviewStage({
                 <div
                   key={photo.id}
                   data-testid={`batch-photo-item-${index}`}
-                  className={`w-44 shrink-0 rounded-lg border p-1.5 flex items-center gap-2 transition-colors ${
+                  className={`w-48 shrink-0 rounded-lg border p-1.5 flex items-center gap-2 transition-colors ${
                     isSelected
                       ? 'border-brand bg-brand-soft/40'
+                      : photo.status === 'error'
+                      ? 'border-red-200 bg-red-50/40'
                       : 'border-slate-200 bg-white hover:border-slate-300'
                   }`}
                 >
@@ -1288,22 +1398,28 @@ export function PreviewStage({
                     }}
                     className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
                   >
-                    <img
-                      src={photo.thumbUrl}
-                      alt={photo.name}
-                      loading="lazy"
-                      decoding="async"
-                      className="w-9 h-9 rounded object-cover shrink-0 bg-slate-100"
-                    />
+                    {photo.thumbUrl ? (
+                      <img
+                        src={photo.thumbUrl}
+                        alt={photo.name}
+                        loading="lazy"
+                        decoding="async"
+                        className="w-9 h-9 rounded object-cover shrink-0 bg-slate-100"
+                      />
+                    ) : (
+                      <div className="w-9 h-9 rounded shrink-0 bg-slate-100" />
+                    )}
                     <div className="min-w-0 flex-1">
                       <p className="text-[11px] font-medium text-slate-800 truncate">
                         {photo.name}
                       </p>
                       <p
                         title={photo.error}
-                        className={`text-[10px] font-medium ${statusInfo.className}`}
+                        className={`text-[10px] font-medium truncate ${statusInfo.className}`}
                       >
-                        {statusInfo.text}
+                        {photo.status === 'error' && photo.error
+                          ? `失敗：${photo.error}`
+                          : statusInfo.text}
                       </p>
                     </div>
                   </button>

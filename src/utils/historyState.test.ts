@@ -92,3 +92,101 @@ test('pushHistoryState respects maxPast cap and replacePresentState preserves pa
   assert.deepEqual(replaced.past, [2, 3, 4]);
   assert.equal(replaced.present, 99);
 });
+
+import {
+  canDiffRedo,
+  canDiffUndo,
+  createDiffHistory,
+  pushDiffHistory,
+  redoDiffHistory,
+  undoDiffHistory,
+} from './historyState';
+import {
+  DEFAULT_OUTPUT_SETTINGS,
+  WorkspaceHistorySnapshot,
+  createDefaultTextLayer,
+  createImageLayer,
+  workspaceSnapshotDiffCodec,
+} from './layersEngine';
+
+test('DiffHistoryState performs field-level delta undo/redo without cloning untouched asset URLs', () => {
+  const imgLayer = {
+    ...createImageLayer({
+      imageAssetId: 'asset-img-abc',
+      imageDataUrl: 'data:image/png;base64,LARGE_DATA',
+      imageName: 'logo.png',
+      naturalWidth: 200,
+      naturalHeight: 100,
+    }),
+    id: 'img-1',
+  };
+  const textLayer = createDefaultTextLayer({ id: 'txt-1', text: 'Original' });
+
+  const initial: WorkspaceHistorySnapshot = {
+    layers: [textLayer, imgLayer],
+    selectedLayerId: textLayer.id,
+    output: DEFAULT_OUTPUT_SETTINGS,
+    activePresetId: 'custom',
+  };
+
+  let diff = createDiffHistory(initial);
+  assert.equal(canDiffUndo(diff), false);
+
+  // Coalesced text gesture (e.g. slider/typing)
+  diff = pushDiffHistory(
+    diff,
+    {
+      ...diff.present,
+      layers: [{ ...textLayer, fontSize: 56 }, imgLayer],
+    },
+    workspaceSnapshotDiffCodec,
+    { coalesceKey: 'txt-1:fontSize', now: 1000 }
+  );
+  diff = pushDiffHistory(
+    diff,
+    {
+      ...diff.present,
+      layers: [{ ...textLayer, fontSize: 72 }, imgLayer],
+    },
+    workspaceSnapshotDiffCodec,
+    { coalesceKey: 'txt-1:fontSize', now: 1120 }
+  );
+
+  assert.equal(diff.past.length, 1);
+  assert.equal(canDiffUndo(diff), true);
+  assert.equal((diff.present.layers[0] as typeof textLayer).fontSize, 72);
+
+  // Undo collapses whole gesture back to 48
+  diff = undoDiffHistory(diff);
+  assert.equal((diff.present.layers[0] as typeof textLayer).fontSize, 48);
+  assert.equal(diff.present.layers[1].id, 'img-1');
+  assert.equal(canDiffRedo(diff), true);
+
+  diff = redoDiffHistory(diff);
+  assert.equal((diff.present.layers[0] as typeof textLayer).fontSize, 72);
+});
+
+test('DiffHistoryState enforces maxMemoryBytes cap by evicting oldest deltas', () => {
+  const textLayer = createDefaultTextLayer({ id: 'txt-cap', text: 'Start' });
+  let diff = createDiffHistory<WorkspaceHistorySnapshot>({
+    layers: [textLayer],
+    selectedLayerId: textLayer.id,
+    output: DEFAULT_OUTPUT_SETTINGS,
+    activePresetId: 'custom',
+  });
+
+  for (let i = 1; i <= 10; i += 1) {
+    diff = pushDiffHistory(
+      diff,
+      {
+        ...diff.present,
+        layers: [{ ...textLayer, text: `Step-${i}-${'x'.repeat(80)}` }],
+      },
+      workspaceSnapshotDiffCodec,
+      { maxMemoryBytes: 1200, maxPast: 50 }
+    );
+  }
+
+  assert.ok(diff.totalBytes <= 1200);
+  assert.ok(diff.past.length < 10);
+});

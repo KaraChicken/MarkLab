@@ -6,35 +6,48 @@ import { TopBar } from './components/TopBar';
 import {
   UploadedPhoto,
   clearStaleImageCache,
+  createDownsampledPreviewUrl,
   createPhotoThumbnailUrl,
   evictCachedImage,
   exportBatchWorkspaceZip,
   exportCompositeWorkspaceBlob,
   exportWorkspaceBlob,
+  isSupportedImageFile,
   loadImageElement,
+  sanitizeAndLoadLogoFile,
 } from './utils/canvasRenderer';
-import { registerCustomFontFromFile, restoreCustomFonts } from './utils/fontLoader';
 import {
-  HistoryState,
-  canRedo as hasRedoHistory,
-  canUndo as hasUndoHistory,
-  createHistoryState,
-  pushHistoryState,
-  redoHistoryState,
-  replacePresentState,
-  undoHistoryState,
+  registerCustomFontFromFile,
+  restoreCustomFonts,
+  unregisterCustomFont,
+} from './utils/fontLoader';
+import {
+  DiffHistoryState,
+  canDiffRedo,
+  canDiffUndo,
+  createDiffHistory,
+  pushDiffHistory,
+  redoDiffHistory,
+  replaceDiffPresent,
+  undoDiffHistory,
 } from './utils/historyState';
 import {
+  BatchSettings,
   ComparisonMode,
   CustomFontRecord,
+  DEFAULT_BATCH_SETTINGS,
+  DEFAULT_IMAGE_CROP,
   DEFAULT_OUTPUT_SETTINGS,
   DEFAULT_SHORTCUTS,
+  ImageCropRect,
   OutputSettings,
+  QuarterRotation,
   SavedStylePreset,
   ShortcutActionId,
   ShortcutBinding,
   ShortcutMap,
   WatermarkLayer,
+  WorkspaceHistorySnapshot,
   createDefaultTextLayer,
   createImageLayer,
   createQrLayer,
@@ -42,15 +55,30 @@ import {
   estimateOutputFileSize,
   matchesShortcut,
   moveLayerInStack,
+  rotateQuarter,
+  sanitizeBatchFilenamePattern,
   sanitizeLayerPatch,
   validateLayers,
+  workspaceSnapshotDiffCodec,
 } from './utils/layersEngine';
 import {
+  AutoBackupEntry,
+  StorageQuotaStats,
+  clearAllLocalStorage,
+  createWorkspaceAutoBackup,
+  deleteStoredAsset,
+  hydratePresetsFromLocalStorage,
+  hydrateWorkspaceFromStorage,
+  listAutoBackups,
   loadAutoSavedWorkspace,
+  loadBatchSettings,
   loadSavedPresets,
   loadShortcuts,
+  measureStorageQuotaUsage,
   parseWorkspaceBackup,
-  saveAutoSavedWorkspace,
+  persistWorkspaceToStorage,
+  restoreAutoBackupEntry,
+  saveBatchSettings,
   savePresets,
   saveShortcuts,
   serializeWorkspaceBackup,
@@ -64,13 +92,6 @@ import {
 } from './utils/watermarkEngine';
 
 const ShortcutsModal = lazy(() => import('./components/ShortcutsModal'));
-
-interface WorkspaceSnapshot {
-  layers: WatermarkLayer[];
-  selectedLayerId: string;
-  output: OutputSettings;
-  activePresetId: string;
-}
 
 const CONTINUOUS_LAYER_KEYS = new Set([
   'text',
@@ -87,12 +108,14 @@ const CONTINUOUS_LAYER_KEYS = new Set([
 
 const CONTINUOUS_OUTPUT_KEYS = new Set(['customWidth', 'customHeight', 'quality']);
 
-function areSnapshotsEqual(a: WorkspaceSnapshot, b: WorkspaceSnapshot): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+function cloneLayersShallow(list: WatermarkLayer[]): WatermarkLayer[] {
+  return list.map((l) =>
+    l.type === 'image' ? { ...l, crop: l.crop ? { ...l.crop } : undefined } : { ...l }
+  );
 }
 
 function createInitialSnapshot(): {
-  snapshot: WorkspaceSnapshot;
+  snapshot: WorkspaceHistorySnapshot;
   backdrop: PreviewBackdrop;
   customFonts: CustomFontRecord[];
 } {
@@ -127,18 +150,6 @@ function createInitialSnapshot(): {
   };
 }
 
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') resolve(reader.result);
-      else reject(new Error('無法讀取檔案'));
-    };
-    reader.onerror = () => reject(new Error('無法讀取檔案'));
-    reader.readAsDataURL(file);
-  });
-}
-
 function triggerDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
@@ -152,7 +163,11 @@ function triggerDownload(blob: Blob, filename: string) {
 
 function revokePhotoUrls(photo: UploadedPhoto): void {
   URL.revokeObjectURL(photo.url);
-  if (photo.thumbUrl && photo.thumbUrl !== photo.url) {
+  if (photo.previewUrl && photo.previewUrl !== photo.url) {
+    URL.revokeObjectURL(photo.previewUrl);
+    evictCachedImage(photo.previewUrl);
+  }
+  if (photo.thumbUrl && photo.thumbUrl !== photo.url && photo.thumbUrl !== photo.previewUrl) {
     URL.revokeObjectURL(photo.thumbUrl);
   }
   evictCachedImage(photo.url);
@@ -161,17 +176,20 @@ function revokePhotoUrls(photo: UploadedPhoto): void {
 export default function App() {
   const initialState = useMemo(() => createInitialSnapshot(), []);
 
-  const [history, setHistory] = useState<HistoryState<WorkspaceSnapshot>>(() =>
-    createHistoryState(initialState.snapshot)
+  const [history, setHistory] = useState<DiffHistoryState<WorkspaceHistorySnapshot>>(() =>
+    createDiffHistory(initialState.snapshot)
   );
   const { layers, selectedLayerId, output, activePresetId } = history.present;
-  const canUndo = hasUndoHistory(history);
-  const canRedo = hasRedoHistory(history);
+  const canUndo = canDiffUndo(history);
+  const canRedo = canDiffRedo(history);
 
   const [backdrop, setBackdrop] = useState<PreviewBackdrop>(initialState.backdrop);
   const [customFonts, setCustomFonts] = useState<CustomFontRecord[]>(initialState.customFonts);
   const [savedPresets, setSavedPresets] = useState<SavedStylePreset[]>(() =>
     loadSavedPresets()
+  );
+  const [batchSettings, setBatchSettings] = useState<BatchSettings>(() =>
+    loadBatchSettings()
   );
   const [shortcuts, setShortcuts] = useState<ShortcutMap>(() => loadShortcuts());
   const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
@@ -187,6 +205,9 @@ export default function App() {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving'>('saved');
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [storageQuota, setStorageQuota] = useState<StorageQuotaStats | null>(null);
+  const [autoBackups, setAutoBackups] = useState<AutoBackupEntry[]>([]);
 
   const [isExporting, setIsExporting] = useState(false);
   const [isExportingComposite, setIsExportingComposite] = useState(false);
@@ -202,7 +223,16 @@ export default function App() {
   const photosRef = useRef<UploadedPhoto[]>(photos);
   photosRef.current = photos;
 
+  const userDirtyBeforeHydrationRef = useRef(false);
+  const hydrationCompletedRef = useRef(false);
+  const lastBackupAtRef = useRef<number>(Date.now());
+
   const validation = useMemo(() => validateLayers(layers), [layers]);
+
+  const refreshStorageStats = useCallback(() => {
+    setStorageQuota(measureStorageQuotaUsage());
+    setAutoBackups(listAutoBackups());
+  }, []);
 
   // Revoke any remaining Object URLs on full unmount
   useEffect(() => {
@@ -212,32 +242,215 @@ export default function App() {
     };
   }, []);
 
-  // Restore any persisted custom fonts into document.fonts on mount
+  // Hydrate binary assets (Logos + Custom Fonts), LocalStorage workspace, and presets on mount
   useEffect(() => {
-    if (customFonts.length > 0) {
-      void restoreCustomFonts(customFonts);
-    }
+    let cancelled = false;
+
+    const hydrate = async () => {
+      const { workspace, error } = hydrateWorkspaceFromStorage();
+      const presetsHydrated = hydratePresetsFromLocalStorage(loadSavedPresets());
+      if (cancelled) return;
+
+      if (error) {
+        setStorageError(error);
+      }
+
+      if (presetsHydrated.length > 0) {
+        setSavedPresets(presetsHydrated);
+      }
+
+      if (workspace && !userDirtyBeforeHydrationRef.current) {
+        const firstId = workspace.layers[0].id;
+        const validSelected = workspace.layers.some(
+          (l) => l.id === workspace.selectedLayerId
+        )
+          ? workspace.selectedLayerId
+          : firstId;
+
+        setHistory(
+          createDiffHistory({
+            layers: workspace.layers,
+            selectedLayerId: validSelected,
+            output: { ...DEFAULT_OUTPUT_SETTINGS, ...workspace.output },
+            activePresetId: workspace.activePresetId || 'custom',
+          })
+        );
+        setBackdrop(
+          workspace.backdrop === 'photo'
+            ? 'checkerboard'
+            : workspace.backdrop || 'checkerboard'
+        );
+
+        const loadedFonts = Array.isArray(workspace.customFonts)
+          ? workspace.customFonts
+          : [];
+        if (loadedFonts.length > 0) {
+          const { failedErrors } = await restoreCustomFonts(loadedFonts);
+          if (!cancelled) {
+            setCustomFonts(
+              loadedFonts.map((f) =>
+                failedErrors[f.id]
+                  ? { ...f, status: 'error', errorMessage: failedErrors[f.id] }
+                  : { ...f, status: 'loaded', errorMessage: undefined }
+              )
+            );
+          }
+        }
+      }
+
+      hydrationCompletedRef.current = true;
+      refreshStorageStats();
+    };
+
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshStorageStats]);
+
+  // Keep customFonts restored into document.fonts whenever updated
+  useEffect(() => {
+    if (customFonts.length === 0) return;
+    let cancelled = false;
+    void restoreCustomFonts(customFonts).then(({ failedErrors }) => {
+      if (cancelled || Object.keys(failedErrors).length === 0) return;
+      setCustomFonts((prev) =>
+        prev.map((f) =>
+          failedErrors[f.id] && f.status !== 'error'
+            ? { ...f, status: 'error', errorMessage: failedErrors[f.id] }
+            : f
+        )
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [customFonts]);
 
-  // Auto-save current editing workspace to localStorage with clear save status indicator
-  useEffect(() => {
-    setSaveStatus('saving');
-    const timer = window.setTimeout(() => {
-      saveAutoSavedWorkspace({
+  const performWorkspacePersist = useCallback(
+    (createRollingBackupIfDue = false) => {
+      const payload = {
         layers,
         selectedLayerId,
         activePresetId,
-        backdrop: backdrop === 'photo' ? 'checkerboard' : backdrop,
+        backdrop: backdrop === 'photo' ? ('checkerboard' as const) : backdrop,
         output,
         customFonts,
         savedAt: Date.now(),
-      });
+      };
+      const result = persistWorkspaceToStorage(payload);
+      if (!result.ok) {
+        setStorageError(result.error ?? '儲存工作區至 LocalStorage 失敗，請點擊重試');
+      } else {
+        setStorageError(null);
+        if (
+          createRollingBackupIfDue &&
+          Date.now() - lastBackupAtRef.current >= 90_000
+        ) {
+          lastBackupAtRef.current = Date.now();
+          createWorkspaceAutoBackup(payload);
+        }
+      }
       setSaveStatus('saved');
-    }, 320);
-    return () => window.clearTimeout(timer);
-  }, [layers, selectedLayerId, activePresetId, backdrop, output, customFonts]);
+      refreshStorageStats();
+    },
+    [
+      activePresetId,
+      backdrop,
+      customFonts,
+      layers,
+      output,
+      refreshStorageStats,
+      selectedLayerId,
+    ]
+  );
 
-  // P0: Instant mathematical file size estimation — eliminates full-canvas Blob generation per slider tick
+  // Debounced auto-save to LocalStorage
+  useEffect(() => {
+    if (!hydrationCompletedRef.current) return;
+    setSaveStatus('saving');
+    const timer = window.setTimeout(() => {
+      performWorkspacePersist(true);
+    }, 360);
+    return () => window.clearTimeout(timer);
+  }, [performWorkspacePersist]);
+
+  const handleRetryStorageSave = useCallback(() => {
+    setSaveStatus('saving');
+    performWorkspacePersist(false);
+  }, [performWorkspacePersist]);
+
+  const handleCreateBackupNow = useCallback(() => {
+    const payload = {
+      layers,
+      selectedLayerId,
+      activePresetId,
+      backdrop: backdrop === 'photo' ? ('checkerboard' as const) : backdrop,
+      output,
+      customFonts,
+      savedAt: Date.now(),
+    };
+    const created = createWorkspaceAutoBackup(
+      payload,
+      `手動備份 (${new Date().toLocaleTimeString('zh-Hant', { hour12: false })})`
+    );
+    if (created) {
+      refreshStorageStats();
+      setExportMessage('已建立可還原的工作區備份版本');
+    } else {
+      setStorageError('建立備份版本失敗，請檢查 LocalStorage 儲存空間');
+    }
+  }, [
+    activePresetId,
+    backdrop,
+    customFonts,
+    layers,
+    output,
+    refreshStorageStats,
+    selectedLayerId,
+  ]);
+
+  const handleRestoreBackup = useCallback(async (entry: AutoBackupEntry) => {
+    userDirtyBeforeHydrationRef.current = true;
+    try {
+      const restored = restoreAutoBackupEntry(entry);
+      const validSelected = restored.layers.some((l) => l.id === restored.selectedLayerId)
+        ? restored.selectedLayerId
+        : restored.layers[0].id;
+      setHistory((prev) =>
+        pushDiffHistory(
+          prev,
+          {
+            layers: restored.layers,
+            selectedLayerId: validSelected,
+            output: { ...DEFAULT_OUTPUT_SETTINGS, ...restored.output },
+            activePresetId: restored.activePresetId || 'custom',
+          },
+          workspaceSnapshotDiffCodec
+        )
+      );
+      if (restored.customFonts.length > 0) {
+        const { failedErrors } = await restoreCustomFonts(restored.customFonts);
+        setCustomFonts(
+          restored.customFonts.map((f) =>
+            failedErrors[f.id]
+              ? { ...f, status: 'error', errorMessage: failedErrors[f.id] }
+              : { ...f, status: 'loaded', errorMessage: undefined }
+          )
+        );
+      }
+      setBackdrop(
+        restored.backdrop === 'photo'
+          ? 'checkerboard'
+          : restored.backdrop || 'checkerboard'
+      );
+      setExportMessage(`已還原至「${entry.label}」`);
+    } catch {
+      setExportMessage('還原備份失敗，資料可能已遺失');
+    }
+  }, []);
+
+  // P0: Instant mathematical file size estimation
   const estimatedFileSize = useMemo(() => {
     if (!validation.valid) return null;
     const isComposite = backdrop === 'photo' && photos.length > 0;
@@ -263,7 +476,7 @@ export default function App() {
   const handleSelectLayer = useCallback((layerId: string) => {
     setHistory((prev) => {
       if (prev.present.selectedLayerId === layerId) return prev;
-      return replacePresentState(prev, {
+      return replaceDiffPresent(prev, {
         ...prev.present,
         selectedLayerId: layerId,
       });
@@ -272,6 +485,7 @@ export default function App() {
 
   const handleUpdateLayer = useCallback(
     (layerId: string, patch: Record<string, unknown>, explicitCoalesceKey?: string) => {
+      userDirtyBeforeHydrationRef.current = true;
       if ('color' in patch) {
         setHasCustomColor(true);
       }
@@ -287,17 +501,15 @@ export default function App() {
         const nextLayers = prev.present.layers.map((layer) =>
           layer.id === layerId ? sanitizeLayerPatch(layer, patch) : layer
         );
-        return pushHistoryState(
+        return pushDiffHistory(
           prev,
           {
             ...prev.present,
             layers: nextLayers,
             activePresetId: 'custom',
           },
-          {
-            coalesceKey: inferredCoalesce,
-            isEqual: areSnapshotsEqual,
-          }
+          workspaceSnapshotDiffCodec,
+          { coalesceKey: inferredCoalesce }
         );
       });
     },
@@ -305,6 +517,7 @@ export default function App() {
   );
 
   const handleAddTextLayer = useCallback(() => {
+    userDirtyBeforeHydrationRef.current = true;
     setHistory((prev) => {
       const count = prev.present.layers.filter((l) => l.type === 'text').length;
       const newLayer = createDefaultTextLayer({
@@ -315,7 +528,7 @@ export default function App() {
         xNorm: 0.5,
         yNorm: Math.min(0.85, 0.42 + count * 0.1),
       });
-      return pushHistoryState(
+      return pushDiffHistory(
         prev,
         {
           ...prev.present,
@@ -323,78 +536,97 @@ export default function App() {
           selectedLayerId: newLayer.id,
           activePresetId: 'custom',
         },
-        { isEqual: areSnapshotsEqual }
+        workspaceSnapshotDiffCodec
       );
     });
   }, [backdrop]);
 
-  const handleAddLogoFile = useCallback(async (file: File) => {
-    try {
-      const dataUrl = await readFileAsDataUrl(file);
-      const img = await loadImageElement(dataUrl);
-      const naturalWidth = Math.max(1, img.naturalWidth || img.width || 300);
-      const naturalHeight = Math.max(1, img.naturalHeight || img.height || 300);
+  const handleAddLogoFile = useCallback(
+    async (file: File) => {
+      userDirtyBeforeHydrationRef.current = true;
+      try {
+        const loaded = await sanitizeAndLoadLogoFile(file);
+        const newLayer = createImageLayer({
+          imageAssetId: loaded.assetId,
+          imageDataUrl: loaded.dataUrl,
+          imageName: file.name,
+          naturalWidth: loaded.naturalWidth,
+          naturalHeight: loaded.naturalHeight,
+        });
 
-      const newLayer = createImageLayer({
-        imageDataUrl: dataUrl,
-        imageName: file.name,
-        naturalWidth,
-        naturalHeight,
-      });
+        setHistory((prev) =>
+          pushDiffHistory(
+            prev,
+            {
+              ...prev.present,
+              layers: [...prev.present.layers, newLayer],
+              selectedLayerId: newLayer.id,
+              activePresetId: 'custom',
+            },
+            workspaceSnapshotDiffCodec
+          )
+        );
+        void refreshStorageStats();
+        setExportMessage(
+          loaded.warnings.length > 0
+            ? `已安全清理 SVG 並新增 Logo：${file.name}`
+            : `已新增 Logo 圖層：${file.name}`
+        );
+      } catch (err) {
+        setExportMessage(
+          err instanceof Error ? err.message : 'Logo 圖片載入失敗，請確認檔案未損毀'
+        );
+      }
+    },
+    [refreshStorageStats]
+  );
 
-      setHistory((prev) =>
-        pushHistoryState(
-          prev,
-          {
-            ...prev.present,
-            layers: [...prev.present.layers, newLayer],
-            selectedLayerId: newLayer.id,
-            activePresetId: 'custom',
-          },
-          { isEqual: areSnapshotsEqual }
-        )
-      );
-      setExportMessage(`已新增 Logo 圖層：${file.name}`);
-    } catch {
-      setExportMessage('Logo 圖片載入失敗，請確認格式為 PNG 或 SVG');
-    }
-  }, []);
-
-  const handleReplaceLogoFile = useCallback(async (layerId: string, file: File) => {
-    try {
-      const dataUrl = await readFileAsDataUrl(file);
-      const img = await loadImageElement(dataUrl);
-      const naturalWidth = Math.max(1, img.naturalWidth || img.width || 300);
-      const naturalHeight = Math.max(1, img.naturalHeight || img.height || 300);
-
-      setHistory((prev) =>
-        pushHistoryState(
-          prev,
-          {
-            ...prev.present,
-            layers: prev.present.layers.map((layer) =>
-              layer.id === layerId && layer.type === 'image'
-                ? {
-                    ...layer,
-                    imageDataUrl: dataUrl,
-                    imageName: file.name,
-                    naturalWidth,
-                    naturalHeight,
-                  }
-                : layer
-            ),
-            activePresetId: 'custom',
-          },
-          { isEqual: areSnapshotsEqual }
-        )
-      );
-      setExportMessage(`已更換 Logo：${file.name}`);
-    } catch {
-      setExportMessage('Logo 圖片更換失敗，請重試');
-    }
-  }, []);
+  const handleReplaceLogoFile = useCallback(
+    async (layerId: string, file: File) => {
+      userDirtyBeforeHydrationRef.current = true;
+      try {
+        const loaded = await sanitizeAndLoadLogoFile(file);
+        setHistory((prev) =>
+          pushDiffHistory(
+            prev,
+            {
+              ...prev.present,
+              layers: prev.present.layers.map((layer) =>
+                layer.id === layerId && layer.type === 'image'
+                  ? {
+                      ...layer,
+                      imageAssetId: loaded.assetId,
+                      imageDataUrl: loaded.dataUrl,
+                      imageName: file.name,
+                      naturalWidth: loaded.naturalWidth,
+                      naturalHeight: loaded.naturalHeight,
+                      crop: { ...DEFAULT_IMAGE_CROP },
+                      sourceRotation: 0,
+                    }
+                  : layer
+              ),
+              activePresetId: 'custom',
+            },
+            workspaceSnapshotDiffCodec
+          )
+        );
+        void refreshStorageStats();
+        setExportMessage(
+          loaded.warnings.length > 0
+            ? `已安全清理 SVG 並更換 Logo：${file.name}`
+            : `已更換 Logo：${file.name}`
+        );
+      } catch (err) {
+        setExportMessage(
+          err instanceof Error ? err.message : 'Logo 圖片更換失敗，請確認格式或重試'
+        );
+      }
+    },
+    [refreshStorageStats]
+  );
 
   const handleAddQrLayer = useCallback(() => {
+    userDirtyBeforeHydrationRef.current = true;
     setHistory((prev) => {
       const count = prev.present.layers.filter((l) => l.type === 'qrcode').length;
       const newLayer = createQrLayer({
@@ -403,7 +635,7 @@ export default function App() {
         xNorm: 0.78,
         yNorm: 0.76,
       });
-      return pushHistoryState(
+      return pushDiffHistory(
         prev,
         {
           ...prev.present,
@@ -411,19 +643,20 @@ export default function App() {
           selectedLayerId: newLayer.id,
           activePresetId: 'custom',
         },
-        { isEqual: areSnapshotsEqual }
+        workspaceSnapshotDiffCodec
       );
     });
   }, []);
 
   const handleDuplicateLayer = useCallback((layerId: string) => {
+    userDirtyBeforeHydrationRef.current = true;
     setHistory((prev) => {
       const idx = prev.present.layers.findIndex((l) => l.id === layerId);
       if (idx === -1) return prev;
       const copy = duplicateLayer(prev.present.layers[idx]);
       const nextLayers = [...prev.present.layers];
       nextLayers.splice(idx + 1, 0, copy);
-      return pushHistoryState(
+      return pushDiffHistory(
         prev,
         {
           ...prev.present,
@@ -431,38 +664,52 @@ export default function App() {
           selectedLayerId: copy.id,
           activePresetId: 'custom',
         },
-        { isEqual: areSnapshotsEqual }
+        workspaceSnapshotDiffCodec
       );
     });
   }, []);
 
   const handleMoveLayer = useCallback((layerId: string, direction: 'up' | 'down') => {
+    userDirtyBeforeHydrationRef.current = true;
     setHistory((prev) => {
       const nextLayers = moveLayerInStack(prev.present.layers, layerId, direction);
       if (nextLayers === prev.present.layers) return prev;
-      return pushHistoryState(
+      return pushDiffHistory(
         prev,
         {
           ...prev.present,
           layers: nextLayers,
           activePresetId: 'custom',
         },
-        { isEqual: areSnapshotsEqual }
+        workspaceSnapshotDiffCodec
       );
     });
   }, []);
 
   const handleDeleteLayer = useCallback((layerId: string) => {
+    userDirtyBeforeHydrationRef.current = true;
     setHistory((prev) => {
       if (prev.present.layers.length <= 1) return prev;
       const idx = prev.present.layers.findIndex((l) => l.id === layerId);
       if (idx === -1) return prev;
+      const targetLayer = prev.present.layers[idx];
       const nextLayers = prev.present.layers.filter((l) => l.id !== layerId);
       const nextSelected =
         prev.present.selectedLayerId === layerId
           ? nextLayers[Math.max(0, idx - 1)].id
           : prev.present.selectedLayerId;
-      return pushHistoryState(
+
+      if (
+        targetLayer.type === 'image' &&
+        targetLayer.imageAssetId &&
+        !nextLayers.some(
+          (l) => l.type === 'image' && l.imageAssetId === targetLayer.imageAssetId
+        )
+      ) {
+        deleteStoredAsset(targetLayer.imageAssetId);
+      }
+
+      return pushDiffHistory(
         prev,
         {
           ...prev.present,
@@ -470,41 +717,86 @@ export default function App() {
           selectedLayerId: nextSelected,
           activePresetId: 'custom',
         },
-        { isEqual: areSnapshotsEqual }
+        workspaceSnapshotDiffCodec
       );
     });
   }, []);
 
-  const handleUploadFontFile = useCallback(async (file: File) => {
-    setFontUploadError(null);
-    try {
-      const fontRecord = await registerCustomFontFromFile(file);
-      setCustomFonts((prev) => [...prev, fontRecord]);
+  const handleUploadFontFile = useCallback(
+    async (file: File) => {
+      userDirtyBeforeHydrationRef.current = true;
+      setFontUploadError(null);
+      try {
+        const fontRecord = await registerCustomFontFromFile(file);
+        setCustomFonts((prev) => [...prev, fontRecord]);
+        setHistory((prev) => {
+          const targetId = prev.present.selectedLayerId;
+          const targetLayer = prev.present.layers.find((l) => l.id === targetId);
+          if (!targetLayer || targetLayer.type !== 'text') return prev;
+          return pushDiffHistory(
+            prev,
+            {
+              ...prev.present,
+              layers: prev.present.layers.map((l) =>
+                l.id === targetId && l.type === 'text'
+                  ? { ...l, fontStyle: 'custom', customFontId: fontRecord.id }
+                  : l
+              ),
+              activePresetId: 'custom',
+            },
+            workspaceSnapshotDiffCodec
+          );
+        });
+        void refreshStorageStats();
+        setExportMessage(`已載入自訂字型「${fontRecord.name}」`);
+      } catch (err) {
+        setFontUploadError(err instanceof Error ? err.message : '字型載入失敗');
+      }
+    },
+    [refreshStorageStats]
+  );
+
+  const handleRenameCustomFont = useCallback((fontId: string, newName: string) => {
+    const trimmed = newName.trim().slice(0, 24);
+    if (!trimmed) return;
+    setCustomFonts((prev) =>
+      prev.map((f) => (f.id === fontId ? { ...f, name: trimmed } : f))
+    );
+    setExportMessage(`已將字型重新命名為「${trimmed}」`);
+  }, []);
+
+  const handleDeleteCustomFont = useCallback(
+    async (fontId: string) => {
+      const target = customFonts.find((f) => f.id === fontId);
+      if (!target) return;
+      await unregisterCustomFont(target);
+      setCustomFonts((prev) => prev.filter((f) => f.id !== fontId));
       setHistory((prev) => {
-        const targetId = prev.present.selectedLayerId;
-        const targetLayer = prev.present.layers.find((l) => l.id === targetId);
-        if (!targetLayer || targetLayer.type !== 'text') return prev;
-        return pushHistoryState(
+        const usesDeleted = prev.present.layers.some(
+          (l) => l.type === 'text' && l.customFontId === fontId
+        );
+        if (!usesDeleted) return prev;
+        return pushDiffHistory(
           prev,
           {
             ...prev.present,
             layers: prev.present.layers.map((l) =>
-              l.id === targetId && l.type === 'text'
-                ? { ...l, fontStyle: 'custom', customFontId: fontRecord.id }
+              l.type === 'text' && l.customFontId === fontId
+                ? { ...l, fontStyle: 'default', customFontId: undefined }
                 : l
             ),
-            activePresetId: 'custom',
           },
-          { isEqual: areSnapshotsEqual }
+          workspaceSnapshotDiffCodec
         );
       });
-      setExportMessage(`已載入自訂字型「${fontRecord.name}」`);
-    } catch (err) {
-      setFontUploadError(err instanceof Error ? err.message : '字型載入失敗');
-    }
-  }, []);
+      void refreshStorageStats();
+      setExportMessage(`已刪除自訂字型「${target.name}」`);
+    },
+    [customFonts, refreshStorageStats]
+  );
 
   const handleUpdateOutput = useCallback((patch: Partial<OutputSettings>) => {
+    userDirtyBeforeHydrationRef.current = true;
     const keys = Object.keys(patch);
     const coalesceKey =
       keys.length === 1 && CONTINUOUS_OUTPUT_KEYS.has(keys[0])
@@ -512,21 +804,35 @@ export default function App() {
         : undefined;
 
     setHistory((prev) =>
-      pushHistoryState(
+      pushDiffHistory(
         prev,
         {
           ...prev.present,
           output: { ...prev.present.output, ...patch },
         },
-        {
-          coalesceKey,
-          isEqual: areSnapshotsEqual,
-        }
+        workspaceSnapshotDiffCodec,
+        { coalesceKey }
       )
     );
   }, []);
 
+  const handleUpdateBatchSettings = useCallback((patch: Partial<BatchSettings>) => {
+    setBatchSettings((prev) => {
+      const next: BatchSettings = {
+        ...prev,
+        ...patch,
+        filenamePattern:
+          patch.filenamePattern !== undefined
+            ? sanitizeBatchFilenamePattern(patch.filenamePattern)
+            : prev.filenamePattern,
+      };
+      saveBatchSettings(next);
+      return next;
+    });
+  }, []);
+
   const handleApplyPreset = useCallback((presetId: string) => {
+    userDirtyBeforeHydrationRef.current = true;
     setHistory((prev) => {
       const targetId = prev.present.selectedLayerId;
       let nextOutput = { ...prev.present.output };
@@ -571,7 +877,7 @@ export default function App() {
         return layer;
       });
 
-      return pushHistoryState(
+      return pushDiffHistory(
         prev,
         {
           ...prev.present,
@@ -579,7 +885,7 @@ export default function App() {
           output: nextOutput,
           activePresetId: presetId,
         },
-        { isEqual: areSnapshotsEqual }
+        workspaceSnapshotDiffCodec
       );
     });
   }, []);
@@ -592,7 +898,7 @@ export default function App() {
         name,
         createdAt: now,
         updatedAt: now,
-        layers: JSON.parse(JSON.stringify(layers)) as WatermarkLayer[],
+        layers: cloneLayersShallow(layers),
         output: { ...output },
       };
       setSavedPresets((prev) => {
@@ -606,19 +912,21 @@ export default function App() {
   );
 
   const handleApplySavedPreset = useCallback((preset: SavedStylePreset) => {
-    const clonedLayers = JSON.parse(JSON.stringify(preset.layers)) as WatermarkLayer[];
+    userDirtyBeforeHydrationRef.current = true;
+    const [hydratedPreset] = hydratePresetsFromLocalStorage([preset]);
+    const clonedLayers = cloneLayersShallow(hydratedPreset.layers);
     if (clonedLayers.length === 0) return;
 
     setHistory((prev) =>
-      pushHistoryState(
+      pushDiffHistory(
         prev,
         {
           layers: clonedLayers,
           selectedLayerId: clonedLayers[0].id,
-          output: { ...DEFAULT_OUTPUT_SETTINGS, ...preset.output },
-          activePresetId: preset.id,
+          output: { ...DEFAULT_OUTPUT_SETTINGS, ...hydratedPreset.output },
+          activePresetId: hydratedPreset.id,
         },
-        { isEqual: areSnapshotsEqual }
+        workspaceSnapshotDiffCodec
       )
     );
     setExportMessage(`已套用樣式「${preset.name}」`);
@@ -659,12 +967,19 @@ export default function App() {
   }, [activePresetId, backdrop, customFonts, layers, output, savedPresets, selectedLayerId]);
 
   const handleImportWorkspaceJson = useCallback(async (file: File) => {
+    userDirtyBeforeHydrationRef.current = true;
     try {
       const raw = await file.text();
       const restored = parseWorkspaceBackup(raw);
       if (restored.customFonts.length > 0) {
-        setCustomFonts(restored.customFonts);
-        await restoreCustomFonts(restored.customFonts);
+        const { failedErrors } = await restoreCustomFonts(restored.customFonts);
+        setCustomFonts(
+          restored.customFonts.map((f) =>
+            failedErrors[f.id]
+              ? { ...f, status: 'error', errorMessage: failedErrors[f.id] }
+              : { ...f, status: 'loaded', errorMessage: undefined }
+          )
+        );
       }
       if (restored.savedPresets.length > 0) {
         setSavedPresets(restored.savedPresets);
@@ -672,7 +987,7 @@ export default function App() {
       }
       setBackdrop(restored.backdrop);
       setHistory((prev) =>
-        pushHistoryState(
+        pushDiffHistory(
           prev,
           {
             layers: restored.layers,
@@ -680,7 +995,7 @@ export default function App() {
             output: restored.output,
             activePresetId: restored.activePresetId,
           },
-          { isEqual: areSnapshotsEqual }
+          workspaceSnapshotDiffCodec
         )
       );
       setExportMessage(`已成功還原專案備份（${restored.layers.length} 個圖層）`);
@@ -690,33 +1005,49 @@ export default function App() {
   }, []);
 
   const handleUndo = useCallback(() => {
-    setHistory((prev) => undoHistoryState(prev));
+    setHistory((prev) => undoDiffHistory(prev));
   }, []);
 
   const handleRedo = useCallback(() => {
-    setHistory((prev) => redoHistoryState(prev));
+    setHistory((prev) => redoDiffHistory(prev));
   }, []);
 
   const handleAddPhotos = useCallback(async (fileList: FileList) => {
     const newPhotos: UploadedPhoto[] = [];
+    const failedNames: string[] = [];
 
     for (const file of Array.from(fileList)) {
-      if (!file.type.startsWith('image/')) continue;
+      if (!isSupportedImageFile(file)) {
+        failedNames.push(`${file.name}（格式不支援）`);
+        continue;
+      }
+      if (file.size === 0) {
+        failedNames.push(`${file.name}（空檔案）`);
+        continue;
+      }
+
       const url = URL.createObjectURL(file);
       try {
         const img = await loadImageElement(url);
-        const thumbUrl = await createPhotoThumbnailUrl(img, url);
+        const [previewUrl, thumbUrl] = await Promise.all([
+          createDownsampledPreviewUrl(img, url, 1400),
+          createPhotoThumbnailUrl(img, url, 96),
+        ]);
         newPhotos.push({
           id: `${file.name}-${file.size}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           name: file.name,
           url,
+          previewUrl,
           thumbUrl,
           width: img.naturalWidth || img.width,
           height: img.naturalHeight || img.height,
+          crop: { ...DEFAULT_IMAGE_CROP },
+          sourceRotation: 0,
           status: 'pending',
         });
       } catch {
         URL.revokeObjectURL(url);
+        failedNames.push(`${file.name}（圖片損毀或無法解碼）`);
       }
     }
 
@@ -728,9 +1059,62 @@ export default function App() {
       });
       setBackdrop('photo');
       setComparisonMode('composite');
+    }
+
+    if (newPhotos.length > 0 && failedNames.length > 0) {
+      setExportMessage(
+        `已載入 ${newPhotos.length} 張圖片；另 ${failedNames.length} 張損毀或無法載入`
+      );
+    } else if (newPhotos.length > 0) {
       setExportMessage(`已載入 ${newPhotos.length} 張圖片至批次佇列`);
+    } else if (failedNames.length > 0) {
+      setExportMessage(`圖片載入失敗：${failedNames[0]}`);
     }
   }, []);
+
+  const handleRotateActivePhoto = useCallback(() => {
+    setPhotos((prev) =>
+      prev.map((p, idx) =>
+        idx === activePhotoIndex
+          ? {
+              ...p,
+              sourceRotation: rotateQuarter((p.sourceRotation ?? 0) as QuarterRotation, 90),
+            }
+          : p
+      )
+    );
+  }, [activePhotoIndex]);
+
+  const handleCropActivePhoto = useCallback(
+    (ratioKey: 'full' | '1:1' | '4:3' | '16:9') => {
+      setPhotos((prev) =>
+        prev.map((p, idx) => {
+          if (idx !== activePhotoIndex) return p;
+          if (ratioKey === 'full') {
+            return { ...p, crop: { ...DEFAULT_IMAGE_CROP } };
+          }
+          const targetRatio =
+            ratioKey === '1:1' ? 1 : ratioKey === '4:3' ? 4 / 3 : 16 / 9;
+          const srcRatio = Math.max(1, p.width) / Math.max(1, p.height);
+          let cropW = 1;
+          let cropH = 1;
+          if (srcRatio > targetRatio) {
+            cropW = Math.max(0.1, targetRatio / srcRatio);
+          } else if (srcRatio < targetRatio) {
+            cropH = Math.max(0.1, srcRatio / targetRatio);
+          }
+          const nextCrop: ImageCropRect = {
+            x: Number(((1 - cropW) / 2).toFixed(4)),
+            y: Number(((1 - cropH) / 2).toFixed(4)),
+            width: Number(cropW.toFixed(4)),
+            height: Number(cropH.toFixed(4)),
+          };
+          return { ...p, crop: nextCrop };
+        })
+      );
+    },
+    [activePhotoIndex]
+  );
 
   const handleMovePhoto = useCallback((index: number, direction: 'left' | 'right') => {
     setPhotos((prev) => {
@@ -797,7 +1181,7 @@ export default function App() {
           return layer;
         });
         if (!changed) return prev;
-        return replacePresentState(prev, {
+        return replaceDiffPresent(prev, {
           ...prev.present,
           layers: nextLayers,
         });
@@ -812,10 +1196,11 @@ export default function App() {
   }, []);
 
   const handleReset = useCallback(() => {
+    userDirtyBeforeHydrationRef.current = true;
     setHasCustomColor(false);
     const freshLayer = createDefaultTextLayer({ id: 'layer-text-default' });
     setHistory((prev) =>
-      pushHistoryState(
+      pushDiffHistory(
         prev,
         {
           layers: [freshLayer],
@@ -823,7 +1208,7 @@ export default function App() {
           output: DEFAULT_OUTPUT_SETTINGS,
           activePresetId: 'diagonal-stamp',
         },
-        { isEqual: areSnapshotsEqual }
+        workspaceSnapshotDiffCodec
       )
     );
     handleClearPhotos();
@@ -831,6 +1216,34 @@ export default function App() {
     setBackdrop('checkerboard');
     setExportMessage(null);
   }, [handleClearPhotos, handleResetView]);
+
+  const handleClearLocalStorage = useCallback(async () => {
+    userDirtyBeforeHydrationRef.current = true;
+    for (const font of customFonts) {
+      await unregisterCustomFont(font);
+    }
+    clearAllLocalStorage();
+    setCustomFonts([]);
+    setSavedPresets([]);
+    setBatchSettings({ ...DEFAULT_BATCH_SETTINGS });
+    setShortcuts({ ...DEFAULT_SHORTCUTS });
+    setHasCustomColor(false);
+    handleClearPhotos();
+    handleResetView();
+    setBackdrop('checkerboard');
+    const freshLayer = createDefaultTextLayer({ id: 'layer-text-default' });
+    setHistory(
+      createDiffHistory<WorkspaceHistorySnapshot>({
+        layers: [freshLayer],
+        selectedLayerId: freshLayer.id,
+        output: DEFAULT_OUTPUT_SETTINGS,
+        activePresetId: 'diagonal-stamp',
+      })
+    );
+    setStorageError(null);
+    refreshStorageStats();
+    setExportMessage('已清除 LocalStorage 本地儲存空間');
+  }, [customFonts, handleClearPhotos, handleResetView, refreshStorageStats]);
 
   const handleExport = useCallback(
     async (formatOverride?: ExportFormat) => {
@@ -861,14 +1274,15 @@ export default function App() {
 
   const handleSelectFormatAndExport = useCallback(
     (format: ExportFormat) => {
+      userDirtyBeforeHydrationRef.current = true;
       setHistory((prev) =>
-        pushHistoryState(
+        pushDiffHistory(
           prev,
           {
             ...prev.present,
             output: { ...prev.present.output, format },
           },
-          { isEqual: areSnapshotsEqual }
+          workspaceSnapshotDiffCodec
         )
       );
       if (validation.valid) {
@@ -907,78 +1321,134 @@ export default function App() {
     batchAbortRef.current?.abort();
   }, []);
 
-  const handleExportComposite = useCallback(async () => {
-    if (!validation.valid || photos.length === 0 || isExportingComposite) return;
-    setIsExportingComposite(true);
-    setExportMessage(null);
+  const runBatchJob = useCallback(
+    async (onlyPhotoIds?: Set<string>) => {
+      if (!validation.valid || photos.length === 0 || isExportingComposite) return;
+      setIsExportingComposite(true);
+      setExportMessage(null);
 
-    const controller = new AbortController();
-    batchAbortRef.current = controller;
+      const controller = new AbortController();
+      batchAbortRef.current = controller;
 
-    try {
-      if (photos.length === 1) {
-        const photo = photos[0];
-        setPhotos((prev) =>
-          prev.map((p, i) => (i === 0 ? { ...p, status: 'processing', error: undefined } : p))
-        );
-        const { blob, width, height } = await exportCompositeWorkspaceBlob(
-          photo,
-          layers,
-          output,
-          customFonts
-        );
-        const filename = buildCompositeFilename(photo.name, output.format);
-        triggerDownload(blob, filename);
-        setPhotos((prev) =>
-          prev.map((p, i) => (i === 0 ? { ...p, status: 'success' } : p))
-        );
-        setExportMessage(`已匯出合成圖 ${filename}（${width} × ${height} px）`);
-      } else {
-        setPhotos((prev) =>
-          prev.map((p) => ({ ...p, status: 'pending', error: undefined }))
-        );
-        setBatchProgress({ completed: 0, total: photos.length });
+      try {
+        if (photos.length === 1 && !onlyPhotoIds) {
+          const photo = photos[0];
+          setPhotos((prev) =>
+            prev.map((p, i) =>
+              i === 0 ? { ...p, status: 'processing', error: undefined } : p
+            )
+          );
+          const { blob, width, height } = await exportCompositeWorkspaceBlob(
+            photo,
+            layers,
+            output,
+            customFonts
+          );
+          const filename = buildCompositeFilename(photo.name, output.format);
+          triggerDownload(blob, filename);
+          setPhotos((prev) =>
+            prev.map((p, i) => (i === 0 ? { ...p, status: 'success' } : p))
+          );
+          setExportMessage(`已匯出合成圖 ${filename}（${width} × ${height} px）`);
+        } else {
+          const targetIds = onlyPhotoIds ?? new Set(photos.map((p) => p.id));
+          setPhotos((prev) =>
+            prev.map((p) =>
+              targetIds.has(p.id) ? { ...p, status: 'pending', error: undefined } : p
+            )
+          );
+          setBatchProgress({ completed: 0, total: targetIds.size });
 
-        const { zipBlob, successCount, failCount } = await exportBatchWorkspaceZip(
-          photos,
-          layers,
-          output,
-          customFonts,
-          (photoId, status, completedCount, totalCount, error) => {
-            setBatchProgress({ completed: completedCount, total: totalCount });
-            setPhotos((prev) =>
-              prev.map((p) => (p.id === photoId ? { ...p, status, error } : p))
-            );
-          },
-          controller.signal
-        );
+          const result = await exportBatchWorkspaceZip(
+            photos,
+            layers,
+            output,
+            customFonts,
+            {
+              concurrency: batchSettings.concurrency,
+              filenamePattern: batchSettings.filenamePattern,
+              zipChunkSize: batchSettings.zipChunkSize,
+              onlyPhotoIds,
+              signal: controller.signal,
+              onProgress: (photoId, status, completedCount, totalCount, error) => {
+                setBatchProgress({ completed: completedCount, total: totalCount });
+                setPhotos((prev) =>
+                  prev.map((p) => (p.id === photoId ? { ...p, status, error } : p))
+                );
+              },
+            }
+          );
 
-        triggerDownload(zipBlob, `watermarked-photos-${photos.length}.zip`);
-        setExportMessage(
-          failCount > 0
-            ? `批次完成：成功 ${successCount} 張、失敗 ${failCount} 張`
-            : `已完成全部 ${successCount} 張批次合成並下載 ZIP`
-        );
+          result.zipBlobs.forEach((part, idx) => {
+            window.setTimeout(() => {
+              triggerDownload(part.blob, part.filename);
+            }, idx * 250);
+          });
+
+          const chunkMsg =
+            result.zipBlobs.length > 1
+              ? `，已分成 ${result.zipBlobs.length} 個 ZIP 打包下載`
+              : '並下載 ZIP';
+
+          setExportMessage(
+            result.failCount > 0
+              ? `批次完成：成功 ${result.successCount} 張、失敗 ${result.failCount} 張`
+              : `已完成 ${result.successCount} 張批次合成${chunkMsg}`
+          );
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          setPhotos((prev) =>
+            prev.map((p) =>
+              p.status === 'pending' || p.status === 'processing'
+                ? { ...p, status: 'cancelled' }
+                : p
+            )
+          );
+          setExportMessage('已取消後續待處理工作');
+        } else {
+          setExportMessage('合成匯出失敗，請重試。');
+        }
+      } finally {
+        batchAbortRef.current = null;
+        setIsExportingComposite(false);
+        const keepUrls = new Set<string>();
+        const currentActive = photosRef.current[activePhotoIndex];
+        if (currentActive) {
+          keepUrls.add(currentActive.url);
+          if (currentActive.previewUrl) keepUrls.add(currentActive.previewUrl);
+        }
+        for (const l of layers) {
+          if (l.type === 'image' && l.imageDataUrl) keepUrls.add(l.imageDataUrl);
+        }
+        clearStaleImageCache(keepUrls);
       }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        setExportMessage('已取消批次處理');
-      } else {
-        setExportMessage('合成匯出失敗，請重試。');
-      }
-    } finally {
-      batchAbortRef.current = null;
-      setIsExportingComposite(false);
-      // Release stale non-active image cache entries after large batch exports (P1)
-      const keepUrls = new Set<string>();
-      const currentActive = photosRef.current[activePhotoIndex];
-      if (currentActive) keepUrls.add(currentActive.url);
-      for (const l of layers) {
-        if (l.type === 'image' && l.imageDataUrl) keepUrls.add(l.imageDataUrl);
-      }
-      clearStaleImageCache(keepUrls);
-    }
-  }, [activePhotoIndex, customFonts, isExportingComposite, layers, output, photos, validation.valid]);
+    },
+    [
+      activePhotoIndex,
+      batchSettings.concurrency,
+      batchSettings.filenamePattern,
+      batchSettings.zipChunkSize,
+      customFonts,
+      isExportingComposite,
+      layers,
+      output,
+      photos,
+      validation.valid,
+    ]
+  );
+
+  const handleExportComposite = useCallback(() => {
+    void runBatchJob();
+  }, [runBatchJob]);
+
+  const handleRetryFailedBatch = useCallback(() => {
+    const failedIds = new Set(
+      photos.filter((p) => p.status === 'error').map((p) => p.id)
+    );
+    if (failedIds.size === 0) return;
+    void runBatchJob(failedIds);
+  }, [photos, runBatchJob]);
 
   const handleUpdateShortcut = useCallback(
     (action: ShortcutActionId, binding: ShortcutBinding) => {
@@ -1033,10 +1503,11 @@ export default function App() {
         altKey: event.altKey,
       };
 
-      // Also support standard Ctrl+Y redo alongside customizable redo
       if (
         matchesShortcut(ev, shortcuts.redo) ||
-        ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'y')
+        ((event.ctrlKey || event.metaKey) &&
+          !event.shiftKey &&
+          event.key.toLowerCase() === 'y')
       ) {
         if (canRedo) {
           event.preventDefault();
@@ -1109,15 +1580,31 @@ export default function App() {
         return;
       }
 
-      // Keyboard nudge (supports Shift+Arrow for 5% steps, default 1% steps)
       const nudgeStep = event.shiftKey ? 0.05 : 0.01;
       const evNoShift = { ...ev, shiftKey: false };
       let dx = 0;
       let dy = 0;
-      if (matchesShortcut(ev, shortcuts.nudgeLeft) || matchesShortcut(evNoShift, shortcuts.nudgeLeft)) dx = -nudgeStep;
-      else if (matchesShortcut(ev, shortcuts.nudgeRight) || matchesShortcut(evNoShift, shortcuts.nudgeRight)) dx = nudgeStep;
-      else if (matchesShortcut(ev, shortcuts.nudgeUp) || matchesShortcut(evNoShift, shortcuts.nudgeUp)) dy = -nudgeStep;
-      else if (matchesShortcut(ev, shortcuts.nudgeDown) || matchesShortcut(evNoShift, shortcuts.nudgeDown)) dy = nudgeStep;
+      if (
+        matchesShortcut(ev, shortcuts.nudgeLeft) ||
+        matchesShortcut(evNoShift, shortcuts.nudgeLeft)
+      ) {
+        dx = -nudgeStep;
+      } else if (
+        matchesShortcut(ev, shortcuts.nudgeRight) ||
+        matchesShortcut(evNoShift, shortcuts.nudgeRight)
+      ) {
+        dx = nudgeStep;
+      } else if (
+        matchesShortcut(ev, shortcuts.nudgeUp) ||
+        matchesShortcut(evNoShift, shortcuts.nudgeUp)
+      ) {
+        dy = -nudgeStep;
+      } else if (
+        matchesShortcut(ev, shortcuts.nudgeDown) ||
+        matchesShortcut(evNoShift, shortcuts.nudgeDown)
+      ) {
+        dy = nudgeStep;
+      }
 
       if (dx !== 0 || dy !== 0) {
         const activeLayer = layers.find((l) => l.id === selectedLayerId);
@@ -1172,6 +1659,7 @@ export default function App() {
           layers={layers}
           selectedLayerId={selectedLayerId}
           output={output}
+          batchSettings={batchSettings}
           customFonts={customFonts}
           savedPresets={savedPresets}
           activePresetId={activePresetId}
@@ -1179,6 +1667,9 @@ export default function App() {
           estimatedFileSize={estimatedFileSize}
           validationError={validation.error}
           fontUploadError={fontUploadError}
+          storageQuota={storageQuota}
+          storageError={storageError}
+          autoBackups={autoBackups}
           onSelectLayer={handleSelectLayer}
           onUpdateLayer={handleUpdateLayer}
           onAddTextLayer={handleAddTextLayer}
@@ -1189,7 +1680,10 @@ export default function App() {
           onMoveLayer={handleMoveLayer}
           onDeleteLayer={handleDeleteLayer}
           onUploadFontFile={(file) => void handleUploadFontFile(file)}
+          onRenameCustomFont={handleRenameCustomFont}
+          onDeleteCustomFont={(id) => void handleDeleteCustomFont(id)}
           onUpdateOutput={handleUpdateOutput}
+          onUpdateBatchSettings={handleUpdateBatchSettings}
           onApplyPreset={handleApplyPreset}
           onSaveStylePreset={handleSaveStylePreset}
           onApplySavedPreset={handleApplySavedPreset}
@@ -1197,6 +1691,10 @@ export default function App() {
           onDeleteSavedPreset={handleDeleteSavedPreset}
           onExportWorkspaceJson={handleExportWorkspaceJson}
           onImportWorkspaceJson={(file) => void handleImportWorkspaceJson(file)}
+          onRetryStorageSave={handleRetryStorageSave}
+          onCreateBackupNow={handleCreateBackupNow}
+          onRestoreBackup={(entry) => void handleRestoreBackup(entry)}
+          onClearLocalStorage={() => void handleClearLocalStorage()}
         />
 
         <PreviewStage
@@ -1213,6 +1711,7 @@ export default function App() {
           batchProgress={batchProgress}
           exportMessage={exportMessage}
           saveStatus={saveStatus}
+          storageError={storageError}
           zoom={zoom}
           pan={pan}
           canUndo={canUndo}
@@ -1229,12 +1728,16 @@ export default function App() {
           onMovePhoto={handleMovePhoto}
           onDeletePhoto={handleDeletePhoto}
           onClearPhotos={handleClearPhotos}
+          onRotateActivePhoto={handleRotateActivePhoto}
+          onCropActivePhoto={handleCropActivePhoto}
           onDimensionsChange={setDimensions}
           onSelectLayer={handleSelectLayer}
           onUpdateLayer={handleUpdateLayer}
           onCopyPng={handleCopyPng}
-          onExportComposite={() => void handleExportComposite()}
+          onExportComposite={handleExportComposite}
+          onRetryFailedBatch={handleRetryFailedBatch}
           onCancelBatch={handleCancelBatch}
+          onRetryStorageSave={handleRetryStorageSave}
           onReset={handleReset}
         />
       </div>

@@ -1,15 +1,19 @@
 import QRCode from 'qrcode';
 import {
   CustomFontRecord,
+  ImageCropRect,
   ImageWatermarkLayer,
   LayerHitBox,
   OutputSettings,
   QrWatermarkLayer,
+  QuarterRotation,
   TextWatermarkLayer,
   WatermarkLayer,
+  computeEffectiveImageSourceDimensions,
   computeImageLayerDimensions,
   getRotatedBoxCorners,
   isLayerContentValid,
+  normalizeCropRect,
   resolveOutputDimensions,
 } from './layersEngine';
 import { resolveLayerFontString } from './fontLoader';
@@ -297,6 +301,66 @@ function drawQrCodeCentered(
   ctx.restore();
 }
 
+export interface ImageSourceTransform {
+  crop?: ImageCropRect;
+  sourceRotation?: QuarterRotation;
+}
+
+function getSourceDimensions(imgSource: DrawableImageSource): { width: number; height: number } {
+  if ('naturalWidth' in imgSource) {
+    return {
+      width: Math.max(1, imgSource.naturalWidth || imgSource.width || 1),
+      height: Math.max(1, imgSource.naturalHeight || imgSource.height || 1),
+    };
+  }
+  return {
+    width: Math.max(1, imgSource.width || 1),
+    height: Math.max(1, imgSource.height || 1),
+  };
+}
+
+export function drawTransformedImageSource(
+  ctx: Canvas2DContext,
+  imgSource: DrawableImageSource,
+  centerX: number,
+  centerY: number,
+  drawWidth: number,
+  drawHeight: number,
+  transform?: ImageSourceTransform
+): void {
+  const srcDims = getSourceDimensions(imgSource);
+  const crop = normalizeCropRect(transform?.crop);
+  const rot = transform?.sourceRotation ?? 0;
+
+  const sx = Math.max(0, Math.min(srcDims.width - 1, Math.round(crop.x * srcDims.width)));
+  const sy = Math.max(0, Math.min(srcDims.height - 1, Math.round(crop.y * srcDims.height)));
+  const sw = Math.max(1, Math.min(srcDims.width - sx, Math.round(crop.width * srcDims.width)));
+  const sh = Math.max(1, Math.min(srcDims.height - sy, Math.round(crop.height * srcDims.height)));
+
+  if (rot === 0) {
+    ctx.drawImage(
+      imgSource,
+      sx,
+      sy,
+      sw,
+      sh,
+      centerX - drawWidth / 2,
+      centerY - drawHeight / 2,
+      drawWidth,
+      drawHeight
+    );
+    return;
+  }
+
+  ctx.save();
+  ctx.translate(centerX, centerY);
+  ctx.rotate((rot * Math.PI) / 180);
+  const boxW = rot === 90 || rot === 270 ? drawHeight : drawWidth;
+  const boxH = rot === 90 || rot === 270 ? drawWidth : drawHeight;
+  ctx.drawImage(imgSource, sx, sy, sw, sh, -boxW / 2, -boxH / 2, boxW, boxH);
+  ctx.restore();
+}
+
 function drawImageCentered(
   ctx: Canvas2DContext,
   imgSource: DrawableImageSource,
@@ -308,7 +372,10 @@ function drawImageCentered(
 ): void {
   ctx.save();
   ctx.globalAlpha = layer.opacity;
-  ctx.drawImage(imgSource, centerX - width / 2, centerY - height / 2, width, height);
+  drawTransformedImageSource(ctx, imgSource, centerX, centerY, width, height, {
+    crop: layer.crop,
+    sourceRotation: layer.sourceRotation ?? 0,
+  });
   ctx.restore();
 }
 
@@ -442,7 +509,9 @@ export function drawSingleWatermarkLayer(
   }
 
   if (layer.type === 'image') {
-    const imgSource = assetsMap.get(layer.imageDataUrl);
+    const imgSource =
+      assetsMap.get(layer.imageDataUrl) ??
+      (layer.imageAssetId ? assetsMap.get(layer.imageAssetId) : undefined);
     if (!imgSource) return null;
 
     const baseDims = computeImageLayerDimensions(layer);
@@ -672,6 +741,7 @@ export function computeCompositeRenderSizing(
   options?: {
     maxPreviewDimension?: number;
     minPreviewDimension?: number;
+    photoTransform?: ImageSourceTransform;
   }
 ): {
   targetWidth: number;
@@ -680,8 +750,17 @@ export function computeCompositeRenderSizing(
   drawHeight: number;
   scaleFactor: number;
 } {
-  const naturalW = Math.max(1, naturalWidth);
-  const naturalH = Math.max(1, naturalHeight);
+  const effectiveSrc = options?.photoTransform
+    ? computeEffectiveImageSourceDimensions(
+        naturalWidth,
+        naturalHeight,
+        options.photoTransform.crop,
+        options.photoTransform.sourceRotation ?? 0
+      )
+    : { width: Math.max(1, naturalWidth), height: Math.max(1, naturalHeight) };
+
+  const naturalW = effectiveSrc.width;
+  const naturalH = effectiveSrc.height;
   const targetOut =
     output.canvasPreset === 'custom'
       ? resolveOutputDimensions(output, { width: naturalW, height: naturalH })
@@ -730,7 +809,8 @@ export function renderCompositeSceneToContext(
   output: OutputSettings,
   customFonts: CustomFontRecord[],
   assetsMap: Map<string, DrawableImageSource>,
-  liveOverrides?: Map<string, Partial<WatermarkLayer>>
+  liveOverrides?: Map<string, Partial<WatermarkLayer>>,
+  photoTransform?: ImageSourceTransform
 ): LayerHitBox[] {
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -741,7 +821,15 @@ export function renderCompositeSceneToContext(
     ctx.fillRect(0, 0, drawWidth, drawHeight);
   }
 
-  ctx.drawImage(photoImage, 0, 0, drawWidth, drawHeight);
+  drawTransformedImageSource(
+    ctx,
+    photoImage,
+    drawWidth / 2,
+    drawHeight / 2,
+    drawWidth,
+    drawHeight,
+    photoTransform
+  );
 
   const hitBoxes: LayerHitBox[] = [];
   for (const rawLayer of layers) {

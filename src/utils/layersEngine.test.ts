@@ -203,3 +203,71 @@ test('matchesShortcut and formatShortcutBinding handle modifiers accurately', ()
   assert.equal(formatShortcutBinding(DEFAULT_SHORTCUTS.undo), 'Ctrl/⌘ + Z');
 });
 
+import {
+  areWorkspaceSnapshotsEqual,
+  formatBatchFilename,
+  rotateQuarter,
+} from './layersEngine';
+
+test('computeImageLayerDimensions accounts for crop rect and 90/270 sourceRotation', () => {
+  const croppedAndRotated = createImageLayer({
+    imageDataUrl: 'data:image/png;base64,AAA',
+    imageName: 'wide.png',
+    naturalWidth: 800,
+    naturalHeight: 400,
+    size: 100,
+    crop: { x: 0.25, y: 0, width: 0.5, height: 1 }, // cropped to 400x400 (1:1)
+    sourceRotation: 90,
+  });
+  assert.deepEqual(computeImageLayerDimensions(croppedAndRotated), { width: 100, height: 100 });
+
+  const uncroppedRotated = createImageLayer({
+    imageDataUrl: 'data:image/png;base64,BBB',
+    imageName: 'banner.png',
+    naturalWidth: 800,
+    naturalHeight: 400,
+    size: 100,
+    sourceRotation: 90, // swapped effective dimensions: 400w x 800h (ratio 2:1 height/width)
+  });
+  assert.deepEqual(computeImageLayerDimensions(uncroppedRotated), { width: 100, height: 200 });
+  assert.equal(rotateQuarter(270, 90), 0);
+});
+
+test('formatBatchFilename renders {name}, {index}, and {date} tokens safely', () => {
+  const ts = Date.UTC(2026, 11, 9);
+  const formatted = formatBatchFilename('{date}_{index}_{name}', {
+    originalName: 'my photo/test?.jpg',
+    index: 4,
+    format: 'webp',
+    timestamp: ts,
+  });
+  assert.equal(formatted, '20261209_005_my-phototest.webp');
+});
+
+test('areWorkspaceSnapshotsEqual compares layer structures accurately without JSON.stringify', () => {
+  const aLayer = createDefaultTextLayer({ id: 't1', text: 'Hello' });
+  const bLayer = createDefaultTextLayer({ id: 't1', text: 'Hello' });
+  const cLayer = createDefaultTextLayer({ id: 't1', text: 'Changed' });
+
+  const snapA = {
+    layers: [aLayer],
+    selectedLayerId: 't1',
+    output: DEFAULT_OUTPUT_SETTINGS,
+    activePresetId: 'custom',
+  };
+  const snapB = {
+    layers: [bLayer],
+    selectedLayerId: 't1',
+    output: DEFAULT_OUTPUT_SETTINGS,
+    activePresetId: 'custom',
+  };
+  const snapC = {
+    layers: [cLayer],
+    selectedLayerId: 't1',
+    output: DEFAULT_OUTPUT_SETTINGS,
+    activePresetId: 'custom',
+  };
+
+  assert.equal(areWorkspaceSnapshotsEqual(snapA, snapB), true);
+  assert.equal(areWorkspaceSnapshotsEqual(snapA, snapC), false);
+});

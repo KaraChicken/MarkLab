@@ -1,16 +1,18 @@
-import JSZip from 'jszip';
 import {
   CustomFontRecord,
+  ImageCropRect,
   OutputSettings,
+  QuarterRotation,
   WatermarkLayer,
 } from '../utils/layersEngine';
 import {
   DrawableImageSource,
+  ImageSourceTransform,
   computeCompositeRenderSizing,
   renderCompositeSceneToContext,
 } from '../utils/canvasDrawCore';
 import { restoreCustomFonts } from '../utils/fontLoader';
-import { buildCompositeFilename, getMimeType } from '../utils/watermarkEngine';
+import { getMimeType } from '../utils/watermarkEngine';
 
 interface WorkerInitMessage {
   type: 'init';
@@ -24,27 +26,28 @@ interface WorkerProcessPhotoMessage {
   type: 'process';
   photoId: string;
   name: string;
+  index: number;
   bitmap: ImageBitmap;
+  crop?: ImageCropRect;
+  sourceRotation?: QuarterRotation;
 }
 
-interface WorkerFinalizeMessage {
-  type: 'finalize';
-}
-
-interface WorkerCancelMessage {
-  type: 'cancel';
+interface WorkerDisposeMessage {
+  type: 'dispose';
 }
 
 type WorkerInMessage =
   | WorkerInitMessage
   | WorkerProcessPhotoMessage
-  | WorkerFinalizeMessage
-  | WorkerCancelMessage;
+  | WorkerDisposeMessage;
 
 interface WorkerScopeMinimal {
   fonts?: FontFaceSet;
   postMessage: (message: unknown, transfer?: Transferable[]) => void;
-  addEventListener: (type: 'message', listener: (ev: MessageEvent<WorkerInMessage>) => void) => void;
+  addEventListener: (
+    type: 'message',
+    listener: (ev: MessageEvent<WorkerInMessage>) => void
+  ) => void;
 }
 
 const ctxScope = self as unknown as WorkerScopeMinimal;
@@ -53,10 +56,8 @@ let currentLayers: WatermarkLayer[] = [];
 let currentOutput: OutputSettings | null = null;
 let currentCustomFonts: CustomFontRecord[] = [];
 const logoBitmaps = new Map<string, DrawableImageSource>();
-const usedNames = new Set<string>();
-let zip: JSZip | null = null;
 let reusableCanvas: OffscreenCanvas | null = null;
-let cancelled = false;
+let disposed = false;
 
 function cleanupWorkerMemory(): void {
   logoBitmaps.forEach((bmp) => {
@@ -65,8 +66,6 @@ function cleanupWorkerMemory(): void {
     }
   });
   logoBitmaps.clear();
-  usedNames.clear();
-  zip = null;
   if (reusableCanvas) {
     reusableCanvas.width = 0;
     reusableCanvas.height = 0;
@@ -74,39 +73,21 @@ function cleanupWorkerMemory(): void {
   }
 }
 
-function resolveUniqueZipFilename(originalName: string, format: OutputSettings['format']): string {
-  let filename = buildCompositeFilename(originalName, format);
-  if (usedNames.has(filename)) {
-    const dotIdx = filename.lastIndexOf('.');
-    const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
-    const ext = dotIdx > 0 ? filename.slice(dotIdx) : '';
-    let counter = 2;
-    while (usedNames.has(`${stem}-${counter}${ext}`)) {
-      counter += 1;
-    }
-    filename = `${stem}-${counter}${ext}`;
-  }
-  usedNames.add(filename);
-  return filename;
-}
-
 ctxScope.addEventListener('message', async (event: MessageEvent<WorkerInMessage>) => {
   const msg = event.data;
 
-  if (msg.type === 'cancel') {
-    cancelled = true;
+  if (msg.type === 'dispose') {
+    disposed = true;
     cleanupWorkerMemory();
-    ctxScope.postMessage({ type: 'cancelled' });
     return;
   }
 
   if (msg.type === 'init') {
-    cancelled = false;
+    disposed = false;
     cleanupWorkerMemory();
     currentLayers = msg.layers;
     currentOutput = msg.output;
     currentCustomFonts = msg.customFonts;
-    zip = new JSZip();
 
     for (const logo of msg.logos) {
       logoBitmaps.set(logo.url, logo.bitmap);
@@ -121,16 +102,22 @@ ctxScope.addEventListener('message', async (event: MessageEvent<WorkerInMessage>
   }
 
   if (msg.type === 'process') {
-    if (cancelled || !currentOutput || !zip) {
+    if (disposed || !currentOutput) {
       msg.bitmap.close();
       return;
     }
 
     try {
+      const photoTransform: ImageSourceTransform | undefined =
+        msg.crop || Boolean(msg.sourceRotation)
+          ? { crop: msg.crop, sourceRotation: msg.sourceRotation }
+          : undefined;
+
       const sizing = computeCompositeRenderSizing(
         msg.bitmap.width,
         msg.bitmap.height,
-        currentOutput
+        currentOutput,
+        { photoTransform }
       );
 
       if (!reusableCanvas) {
@@ -157,7 +144,9 @@ ctxScope.addEventListener('message', async (event: MessageEvent<WorkerInMessage>
         currentLayers,
         currentOutput,
         currentCustomFonts,
-        logoBitmaps
+        logoBitmaps,
+        undefined,
+        photoTransform
       );
 
       const mime = getMimeType(currentOutput.format);
@@ -172,41 +161,24 @@ ctxScope.addEventListener('message', async (event: MessageEvent<WorkerInMessage>
       });
 
       const arrayBuffer = await blob.arrayBuffer();
-      const filename = resolveUniqueZipFilename(msg.name, currentOutput.format);
-      zip.file(filename, arrayBuffer);
-
-      ctxScope.postMessage({ type: 'photo-done', photoId: msg.photoId });
+      ctxScope.postMessage(
+        {
+          type: 'photo-done',
+          photoId: msg.photoId,
+          index: msg.index,
+          name: msg.name,
+          buffer: arrayBuffer,
+        },
+        [arrayBuffer]
+      );
     } catch (err) {
       ctxScope.postMessage({
         type: 'photo-error',
         photoId: msg.photoId,
-        error: err instanceof Error ? err.message : '處理失敗',
+        error: err instanceof Error ? err.message : '圖片渲染處理失敗',
       });
     } finally {
       msg.bitmap.close();
-    }
-    return;
-  }
-
-  if (msg.type === 'finalize') {
-    if (cancelled || !zip) {
-      cleanupWorkerMemory();
-      return;
-    }
-    try {
-      const buffer = await zip.generateAsync({
-        type: 'arraybuffer',
-        compression: 'DEFLATE',
-        compressionOptions: { level: 3 },
-      });
-      cleanupWorkerMemory();
-      ctxScope.postMessage({ type: 'done', zipBuffer: buffer }, [buffer]);
-    } catch (err) {
-      cleanupWorkerMemory();
-      ctxScope.postMessage({
-        type: 'fatal-error',
-        error: err instanceof Error ? err.message : 'ZIP 打包失敗',
-      });
     }
   }
 });

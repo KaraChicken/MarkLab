@@ -1,3 +1,4 @@
+import { deleteStoredAsset, putStoredAsset } from './storage';
 import { CustomFontRecord, TextWatermarkLayer } from './layersEngine';
 import { resolveWatermarkFont } from './watermarkEngine';
 
@@ -37,36 +38,91 @@ export async function registerCustomFontFromFile(file: File): Promise<CustomFont
   if (!lowerName.endsWith('.ttf') && !lowerName.endsWith('.otf')) {
     throw new Error('僅支援 .ttf 或 .otf 字型檔案');
   }
+  if (file.size === 0) {
+    throw new Error('字型檔案內容為空，請重新選擇');
+  }
 
   const id = `font-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const assetId = `asset-${id}`;
   const cleanLabel = file.name.replace(/\.(ttf|otf)$/i, '').trim() || '自訂字型';
   const familyName = `ClearMarkCustom_${id}`;
   const dataUrl = await fileToDataUrl(file);
 
   if (typeof FontFace !== 'undefined' && typeof document !== 'undefined') {
-    const face = new FontFace(familyName, `url(${dataUrl})`);
-    await face.load();
-    document.fonts.add(face);
-    restoredCustomFontIds.add(id);
-    await document.fonts.ready;
+    try {
+      const face = new FontFace(familyName, `url(${dataUrl})`);
+      await face.load();
+      document.fonts.add(face);
+      restoredCustomFontIds.add(id);
+      await document.fonts.ready;
+    } catch (err) {
+      throw new Error(
+        err instanceof Error && err.message
+          ? `字型解析失敗（可能檔案已損毀）：${err.message}`
+          : '字型無法解析，請確認檔案未損毀且為有效的 TTF / OTF'
+      );
+    }
+  }
+
+  try {
+    putStoredAsset({
+      id: assetId,
+      kind: 'font',
+      name: cleanLabel.slice(0, 24),
+      mimeType: lowerName.endsWith('.otf') ? 'font/otf' : 'font/ttf',
+      dataUrl,
+      byteSize: dataUrl.length,
+      createdAt: Date.now(),
+    });
+  } catch {
+    // Non-fatal if LocalStorage quota is temporarily full; caller handles storage warning
   }
 
   return {
     id,
+    assetId,
     name: cleanLabel.slice(0, 24),
     familyName,
     dataUrl,
+    status: 'loaded',
   };
+}
+
+export async function unregisterCustomFont(font: CustomFontRecord): Promise<void> {
+  if (typeof document !== 'undefined' && document.fonts) {
+    const cleanTarget = font.familyName.replace(/["']/g, '');
+    for (const face of Array.from(document.fonts)) {
+      if (face.family.replace(/["']/g, '') === cleanTarget) {
+        document.fonts.delete(face);
+      }
+    }
+  }
+
+  restoredCustomFontIds.delete(font.id);
+  for (const key of Array.from(loadedFontCacheKeys)) {
+    if (key.includes(font.familyName)) {
+      loadedFontCacheKeys.delete(key);
+    }
+  }
+
+  if (font.assetId) {
+    deleteStoredAsset(font.assetId);
+  }
+}
+
+export interface RestoreFontsResult {
+  failedErrors: Record<string, string>;
 }
 
 export async function restoreCustomFonts(
   fonts: CustomFontRecord[],
   targetFonts?: FontFaceSet
-): Promise<void> {
+): Promise<RestoreFontsResult> {
+  const failedErrors: Record<string, string> = {};
   const fontSet =
     targetFonts ??
     (typeof document !== 'undefined' ? document.fonts : undefined);
-  if (typeof FontFace === 'undefined' || !fontSet) return;
+  if (typeof FontFace === 'undefined' || !fontSet) return { failedErrors };
 
   const loadedFamilies = new Set<string>();
   fontSet.forEach((f) => {
@@ -74,13 +130,16 @@ export async function restoreCustomFonts(
   });
 
   const pending = fonts.filter(
-    (font) => font.dataUrl && !loadedFamilies.has(font.familyName)
+    (font) => !loadedFamilies.has(font.familyName)
   );
-  if (pending.length === 0) return;
+  if (pending.length === 0) return { failedErrors };
 
   await Promise.all(
     pending.map(async (font) => {
-      if (!font.dataUrl) return;
+      if (!font.dataUrl) {
+        failedErrors[font.id] = '找不到字型檔案內容，請重新上傳';
+        return;
+      }
       try {
         const face = new FontFace(font.familyName, `url(${font.dataUrl})`);
         await face.load();
@@ -89,7 +148,7 @@ export async function restoreCustomFonts(
           restoredCustomFontIds.add(font.id);
         }
       } catch {
-        // Ignore broken persisted font entries gracefully
+        failedErrors[font.id] = '字型載入失敗，檔案可能已損毀或不相容';
       }
     })
   );
@@ -99,6 +158,8 @@ export async function restoreCustomFonts(
   } catch {
     // Ignore
   }
+
+  return { failedErrors };
 }
 
 export function resolveLayerFontString(
@@ -108,7 +169,7 @@ export function resolveLayerFontString(
 ): { fontFamily: string; fontWeight: string; fontString: string } {
   if (layer.fontStyle === 'custom' && layer.customFontId) {
     const customFont = customFonts.find((f) => f.id === layer.customFontId);
-    if (customFont) {
+    if (customFont && customFont.status !== 'error') {
       const fontFamily = `"${customFont.familyName}", "Plus Jakarta Sans", "Noto Sans TC", sans-serif`;
       const fontWeight = layer.fontWeight || '500';
       return {

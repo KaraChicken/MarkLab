@@ -1,21 +1,27 @@
 import { ChangeEvent, useEffect, useRef, useState } from 'react';
 import { EditableValue } from './EditableValue';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Check,
   ChevronDown,
   CopyPlus,
+  Crop,
   Eye,
   EyeOff,
   FileDown,
   FileUp,
+  HardDrive,
+  History,
   Image as ImageIcon,
   Link2,
   Lock,
   Pencil,
   Plus,
   QrCode,
+  RefreshCw,
+  RotateCw,
   Trash2,
   Type,
   Unlink2,
@@ -23,10 +29,16 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { SUPPORTED_IMAGE_ACCEPT } from '../utils/canvasRenderer';
+import { AutoBackupEntry, StorageQuotaStats } from '../utils/storage';
 import {
+  BatchSettings,
   CustomFontRecord,
+  DEFAULT_IMAGE_CROP,
+  ImageCropRect,
   OutputCanvasPreset,
   OutputSettings,
+  QuarterRotation,
   SavedStylePreset,
   WatermarkLayer,
   clampDimension,
@@ -35,7 +47,10 @@ import {
   clampQuality,
   computeAspectLockedDimension,
   computeImageLayerDimensions,
+  formatBatchFilename,
   formatBytes,
+  normalizeCropRect,
+  rotateQuarter,
 } from '../utils/layersEngine';
 import {
   COLOR_SWATCHES,
@@ -57,6 +72,7 @@ interface ControlPanelProps {
   layers: WatermarkLayer[];
   selectedLayerId: string;
   output: OutputSettings;
+  batchSettings: BatchSettings;
   customFonts: CustomFontRecord[];
   savedPresets: SavedStylePreset[];
   activePresetId: string;
@@ -64,6 +80,9 @@ interface ControlPanelProps {
   estimatedFileSize: number | null;
   validationError?: string;
   fontUploadError?: string | null;
+  storageQuota: StorageQuotaStats | null;
+  storageError: string | null;
+  autoBackups: AutoBackupEntry[];
   onSelectLayer: (id: string) => void;
   onUpdateLayer: (layerId: string, patch: Record<string, unknown>) => void;
   onAddTextLayer: () => void;
@@ -74,7 +93,10 @@ interface ControlPanelProps {
   onMoveLayer: (layerId: string, direction: 'up' | 'down') => void;
   onDeleteLayer: (layerId: string) => void;
   onUploadFontFile: (file: File) => void;
+  onRenameCustomFont: (fontId: string, name: string) => void;
+  onDeleteCustomFont: (fontId: string) => void;
   onUpdateOutput: (patch: Partial<OutputSettings>) => void;
+  onUpdateBatchSettings: (patch: Partial<BatchSettings>) => void;
   onApplyPreset: (presetId: string) => void;
   onSaveStylePreset: (name: string) => void;
   onApplySavedPreset: (preset: SavedStylePreset) => void;
@@ -82,6 +104,10 @@ interface ControlPanelProps {
   onDeleteSavedPreset: (id: string) => void;
   onExportWorkspaceJson: () => void;
   onImportWorkspaceJson: (file: File) => void;
+  onRetryStorageSave: () => void;
+  onCreateBackupNow: () => void;
+  onRestoreBackup: (entry: AutoBackupEntry) => void;
+  onClearLocalStorage: () => void;
 }
 
 type InspectorTab = 'layers' | 'output' | 'styles';
@@ -110,6 +136,7 @@ export function ControlPanel({
   layers,
   selectedLayerId,
   output,
+  batchSettings,
   customFonts,
   savedPresets,
   activePresetId,
@@ -117,6 +144,9 @@ export function ControlPanel({
   estimatedFileSize,
   validationError,
   fontUploadError,
+  storageQuota,
+  storageError,
+  autoBackups,
   onSelectLayer,
   onUpdateLayer,
   onAddTextLayer,
@@ -127,7 +157,10 @@ export function ControlPanel({
   onMoveLayer,
   onDeleteLayer,
   onUploadFontFile,
+  onRenameCustomFont,
+  onDeleteCustomFont,
   onUpdateOutput,
+  onUpdateBatchSettings,
   onApplyPreset,
   onSaveStylePreset,
   onApplySavedPreset,
@@ -135,12 +168,19 @@ export function ControlPanel({
   onDeleteSavedPreset,
   onExportWorkspaceJson,
   onImportWorkspaceJson,
+  onRetryStorageSave,
+  onCreateBackupNow,
+  onRestoreBackup,
+  onClearLocalStorage,
 }: ControlPanelProps) {
   const [activeTab, setActiveTab] = useState<InspectorTab>('layers');
   const [showAdvancedText, setShowAdvancedText] = useState(false);
   const [newStyleName, setNewStyleName] = useState('');
   const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
   const [editingPresetName, setEditingPresetName] = useState('');
+  const [editingFontId, setEditingFontId] = useState<string | null>(null);
+  const [editingFontName, setEditingFontName] = useState('');
+  const [confirmClearLocal, setConfirmClearLocal] = useState(false);
   const [widthDraft, setWidthDraft] = useState(String(output.customWidth));
   const [heightDraft, setHeightDraft] = useState(String(output.customHeight));
 
@@ -244,15 +284,15 @@ export function ControlPanel({
       <input
         ref={addLogoInputRef}
         type="file"
-        accept="image/png,image/svg+xml,.png,.svg"
+        accept={SUPPORTED_IMAGE_ACCEPT}
         onChange={handleAddLogoChange}
         className="hidden"
-        aria-label="上傳 PNG 或 SVG Logo 圖層"
+        aria-label="上傳 Logo 圖層（PNG/SVG/JPG/WebP/AVIF/GIF）"
       />
       <input
         ref={replaceLogoInputRef}
         type="file"
-        accept="image/png,image/svg+xml,.png,.svg"
+        accept={SUPPORTED_IMAGE_ACCEPT}
         onChange={handleReplaceLogoChange}
         className="hidden"
         aria-label="更換 Logo 圖片"
@@ -638,30 +678,129 @@ export function ControlPanel({
                       </div>
 
                       {customFonts.length > 0 && (
-                        <div className="flex flex-wrap gap-1 pt-0.5">
+                        <div className="space-y-1.5 pt-1" data-testid="custom-fonts-list">
                           {customFonts.map((font) => {
                             const active =
                               selectedLayer.fontStyle === 'custom' &&
                               selectedLayer.customFontId === font.id;
+                            const usageCount = layers.filter(
+                              (l) =>
+                                l.type === 'text' &&
+                                l.fontStyle === 'custom' &&
+                                l.customFontId === font.id
+                            ).length;
+                            const isError = font.status === 'error';
+                            const isEditing = editingFontId === font.id;
+
                             return (
-                              <button
+                              <div
                                 key={font.id}
-                                type="button"
-                                aria-pressed={active}
-                                onClick={() =>
-                                  onUpdateLayer(selectedLayer.id, {
-                                    fontStyle: 'custom',
-                                    customFontId: font.id,
-                                  })
-                                }
-                                className={`px-2 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
-                                  active
-                                    ? 'border-brand bg-brand-soft text-brand-strong'
-                                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                                className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs transition-colors ${
+                                  isError
+                                    ? 'border-red-300 bg-red-50/70'
+                                    : active
+                                    ? 'border-brand bg-brand-soft/60'
+                                    : 'border-slate-200 bg-white'
                                 }`}
                               >
-                                {font.name}
-                              </button>
+                                {isEditing ? (
+                                  <div className="flex items-center gap-1 flex-1 min-w-0">
+                                    <input
+                                      type="text"
+                                      value={editingFontName}
+                                      onChange={(e) => setEditingFontName(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' && editingFontName.trim()) {
+                                          onRenameCustomFont(font.id, editingFontName.trim());
+                                          setEditingFontId(null);
+                                        }
+                                      }}
+                                      aria-label="重新命名自訂字型"
+                                      className="w-full rounded border border-brand px-2 py-0.5 text-xs text-slate-900 focus:outline-none"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (editingFontName.trim()) {
+                                          onRenameCustomFont(font.id, editingFontName.trim());
+                                        }
+                                        setEditingFontId(null);
+                                      }}
+                                      aria-label="確認字型名稱"
+                                      className="p-1 text-emerald-600 hover:bg-emerald-50 rounded cursor-pointer"
+                                    >
+                                      <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={isError}
+                                      aria-pressed={active}
+                                      onClick={() =>
+                                        onUpdateLayer(selectedLayer.id, {
+                                          fontStyle: 'custom',
+                                          customFontId: font.id,
+                                        })
+                                      }
+                                      className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer disabled:cursor-not-allowed"
+                                      title={font.errorMessage}
+                                    >
+                                      <span
+                                        className={`font-semibold truncate ${
+                                          isError
+                                            ? 'text-red-700'
+                                            : active
+                                            ? 'text-brand-strong'
+                                            : 'text-slate-800'
+                                        }`}
+                                      >
+                                        {font.name}
+                                      </span>
+                                      <span
+                                        className={`shrink-0 px-1.5 py-0.5 text-[10px] font-medium rounded ${
+                                          isError
+                                            ? 'bg-red-100 text-red-700'
+                                            : usageCount > 0
+                                            ? 'bg-emerald-100 text-emerald-700'
+                                            : 'bg-slate-100 text-slate-500'
+                                        }`}
+                                      >
+                                        {isError
+                                          ? '載入失敗'
+                                          : usageCount > 0
+                                          ? `使用中 (${usageCount})`
+                                          : '未使用'}
+                                      </span>
+                                    </button>
+
+                                    <div className="inline-flex items-center gap-0.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingFontId(font.id);
+                                          setEditingFontName(font.name);
+                                        }}
+                                        aria-label={`重新命名 ${font.name}`}
+                                        title="重新命名字型"
+                                        className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+                                      >
+                                        <Pencil className="w-3 h-3" aria-hidden="true" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => onDeleteCustomFont(font.id)}
+                                        aria-label={`刪除字型 ${font.name}`}
+                                        title="刪除字型"
+                                        className="p-1 text-slate-400 hover:text-red-600 rounded cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                      </button>
+                                    </div>
+                                  </>
+                                )}
+                              </div>
                             );
                           })}
                         </div>
@@ -730,11 +869,20 @@ export function ControlPanel({
                 <section className="space-y-3">
                   <div className="flex items-center justify-between gap-3 p-2.5 rounded-lg border border-slate-200 bg-slate-50/70">
                     <div className="flex items-center gap-2.5 min-w-0">
-                      <img
-                        src={selectedLayer.imageDataUrl}
-                        alt={selectedLayer.imageName}
-                        className="w-10 h-10 object-contain rounded bg-white border border-slate-200 p-1 shrink-0"
-                      />
+                      {selectedLayer.imageDataUrl ? (
+                        <img
+                          src={selectedLayer.imageDataUrl}
+                          alt={selectedLayer.imageName}
+                          className="w-10 h-10 object-contain rounded bg-white border border-slate-200 p-1 shrink-0"
+                        />
+                      ) : (
+                        <div
+                          aria-label={selectedLayer.imageName}
+                          className="w-10 h-10 flex items-center justify-center rounded bg-white border border-slate-200 p-1 shrink-0 text-slate-400"
+                        >
+                          <ImageIcon className="w-4 h-4" aria-hidden="true" />
+                        </div>
+                      )}
                       <div className="min-w-0">
                         <div className="text-xs font-semibold text-slate-800 truncate">
                           {selectedLayer.imageName}
@@ -790,6 +938,95 @@ export function ControlPanel({
                       }
                       className="studio-slider w-full"
                     />
+                  </div>
+
+                  {/* Logo Image Crop & Quarter Rotation */}
+                  <div className="space-y-2 pt-1 border-t border-slate-200/80">
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                        <Crop className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+                        <span>來源裁切與旋轉</span>
+                      </span>
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateLayer(selectedLayer.id, {
+                              sourceRotation: rotateQuarter(
+                                (selectedLayer.sourceRotation ?? 0) as QuarterRotation,
+                                90
+                              ),
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-50 cursor-pointer"
+                          title="順時針旋轉圖片 90°"
+                        >
+                          <RotateCw className="w-3 h-3" aria-hidden="true" />
+                          <span>旋轉 90° ({selectedLayer.sourceRotation ?? 0}°)</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-lg">
+                      {(
+                        [
+                          { id: 'full', label: '原比例' },
+                          { id: '1:1', label: '1:1' },
+                          { id: '4:3', label: '4:3' },
+                          { id: '16:9', label: '16:9' },
+                        ] as const
+                      ).map((preset) => {
+                        const natW = Math.max(1, selectedLayer.naturalWidth);
+                        const natH = Math.max(1, selectedLayer.naturalHeight);
+                        const currCrop = normalizeCropRect(selectedLayer.crop);
+                        const isFull =
+                          currCrop.x === 0 &&
+                          currCrop.y === 0 &&
+                          currCrop.width === 1 &&
+                          currCrop.height === 1;
+
+                        const applyRatioCrop = (ratioKey: typeof preset.id) => {
+                          if (ratioKey === 'full') {
+                            onUpdateLayer(selectedLayer.id, {
+                              crop: { ...DEFAULT_IMAGE_CROP },
+                            });
+                            return;
+                          }
+                          const targetRatio =
+                            ratioKey === '1:1' ? 1 : ratioKey === '4:3' ? 4 / 3 : 16 / 9;
+                          const srcRatio = natW / natH;
+                          let cropW = 1;
+                          let cropH = 1;
+                          if (srcRatio > targetRatio) {
+                            cropW = Math.max(0.1, targetRatio / srcRatio);
+                          } else if (srcRatio < targetRatio) {
+                            cropH = Math.max(0.1, srcRatio / targetRatio);
+                          }
+                          const nextCrop: ImageCropRect = {
+                            x: Number(((1 - cropW) / 2).toFixed(4)),
+                            y: Number(((1 - cropH) / 2).toFixed(4)),
+                            width: Number(cropW.toFixed(4)),
+                            height: Number(cropH.toFixed(4)),
+                          };
+                          onUpdateLayer(selectedLayer.id, { crop: nextCrop });
+                        };
+
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => applyRatioCrop(preset.id)}
+                            className={`py-1 text-[11px] font-semibold rounded transition-colors cursor-pointer ${
+                              preset.id === 'full' && isFull
+                                ? 'bg-white text-slate-900 shadow-xs'
+                                : 'text-slate-600 hover:bg-white/70 hover:text-slate-900'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 </section>
               )}
@@ -1537,6 +1774,105 @@ export function ControlPanel({
                 </div>
               </div>
             </section>
+
+            <hr className="border-slate-200/80" />
+
+            {/* Batch Processing & Filename Settings */}
+            <section className="space-y-3" aria-label="批次匯出設定">
+              <span className="block text-sm font-semibold text-slate-900">批次處理與命名規則</span>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-700">同時處理併發數（佇列上限）</span>
+                  <span className="font-mono-tabular font-semibold text-brand-strong">
+                    {batchSettings.concurrency} 執行緒
+                  </span>
+                </div>
+                <div
+                  className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-lg"
+                  role="group"
+                  aria-label="批次併發數"
+                >
+                  {([1, 2, 3, 4] as const).map((count) => {
+                    const active = batchSettings.concurrency === count;
+                    return (
+                      <button
+                        key={count}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => onUpdateBatchSettings({ concurrency: count })}
+                        className={`py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {count}x
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="batch-filename-pattern"
+                  className="block text-xs font-medium text-slate-700"
+                >
+                  批次檔名規則（可用 {'{name}'} {'{index}'} {'{date}'}）
+                </label>
+                <input
+                  id="batch-filename-pattern"
+                  type="text"
+                  value={batchSettings.filenamePattern}
+                  onChange={(e) =>
+                    onUpdateBatchSettings({ filenamePattern: e.target.value })
+                  }
+                  placeholder="{name}-watermarked"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-mono-tabular text-slate-900 focus:outline-none focus:border-brand focus:ring-2 focus:ring-brand-ring"
+                />
+                <p className="text-[11px] text-slate-500 font-mono-tabular truncate">
+                  範例預覽：
+                  {formatBatchFilename(batchSettings.filenamePattern, {
+                    originalName: 'product.jpg',
+                    index: 0,
+                    format: output.format,
+                  })}
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="block text-xs font-medium text-slate-700">大量圖片分批打包 ZIP</span>
+                <div
+                  className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg"
+                  role="group"
+                  aria-label="ZIP 分批數量"
+                >
+                  {[
+                    { value: 0, label: '單一 ZIP' },
+                    { value: 20, label: '每 20 張' },
+                    { value: 50, label: '每 50 張' },
+                  ].map((opt) => {
+                    const active = batchSettings.zipChunkSize === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => onUpdateBatchSettings({ zipChunkSize: opt.value })}
+                        className={`py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </section>
           </div>
         )}
 
@@ -1724,6 +2060,155 @@ export function ControlPanel({
                   <FileUp className="w-3.5 h-3.5 text-slate-600" aria-hidden="true" />
                   <span>匯入專案 JSON</span>
                 </button>
+              </div>
+            </section>
+
+            <hr className="border-slate-200/80" />
+
+            {/* Local Storage Management & Auto-Backup Version Restore */}
+            <section className="space-y-3" aria-label="本地儲存空間與備份還原">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                  <HardDrive className="w-4 h-4 text-slate-500" aria-hidden="true" />
+                  <span>本地儲存空間</span>
+                </span>
+                <span
+                  data-testid="storage-usage-text"
+                  className="text-xs font-mono-tabular font-semibold text-slate-700"
+                >
+                  {storageQuota ? formatBytes(storageQuota.totalAppBytes) : '計算中...'}
+                </span>
+              </div>
+
+              {storageQuota && (
+                <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200/90 space-y-1.5 text-[11px] text-slate-600">
+                  <div className="flex items-center justify-between font-mono-tabular">
+                    <span>設定與索引 (LocalStorage)</span>
+                    <span>{formatBytes(storageQuota.localStorageBytes)}</span>
+                  </div>
+                  <div className="flex items-center justify-between font-mono-tabular">
+                    <span>資源與字型 (LocalStorage)</span>
+                    <span>
+                      {storageQuota.assetCount} 項 · {formatBytes(storageQuota.assetBytes)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between font-mono-tabular">
+                    <span>版本備份 (LocalStorage)</span>
+                    <span>
+                      {storageQuota.backupCount} 版 · {formatBytes(storageQuota.backupBytes)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between font-mono-tabular text-slate-500 pt-1 border-t border-slate-200/70">
+                    <span>儲存方式</span>
+                    <span className="font-semibold text-slate-700">瀏覽器 LocalStorage</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2">
+                {!confirmClearLocal ? (
+                  <button
+                    type="button"
+                    data-testid="clear-local-storage-btn"
+                    onClick={() => setConfirmClearLocal(true)}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-red-600 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>清除本地儲存</span>
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-2 w-full justify-between p-2 rounded-lg bg-red-50 border border-red-200 text-xs">
+                    <span className="text-red-700 font-medium">清除所有 LocalStorage 設定與資源？</span>
+                    <div className="inline-flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        data-testid="confirm-clear-local-storage"
+                        onClick={() => {
+                          setConfirmClearLocal(false);
+                          onClearLocalStorage();
+                        }}
+                        className="px-2 py-0.5 rounded bg-red-600 text-white font-semibold hover:bg-red-700 cursor-pointer"
+                      >
+                        確定
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearLocal(false)}
+                        className="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {storageError && (
+                <div
+                  role="alert"
+                  className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700"
+                >
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{storageError}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onRetryStorageSave}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold bg-white border border-red-200 rounded hover:bg-red-100 shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                    <span>重試</span>
+                  </button>
+                </div>
+              )}
+
+              <div className="space-y-2 pt-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                    <History className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+                    <span>本地備份版本 ({autoBackups.length})</span>
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="create-backup-now"
+                    onClick={onCreateBackupNow}
+                    className="px-2 py-1 text-xs font-semibold text-brand-hover hover:bg-brand-soft rounded transition-colors cursor-pointer"
+                  >
+                    立即建立備份
+                  </button>
+                </div>
+
+                {autoBackups.length === 0 ? (
+                  <p className="text-[11px] text-slate-500">
+                    系統會自動保存於瀏覽器 LocalStorage，亦可隨時手動建立可還原的本地版本。
+                  </p>
+                ) : (
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+                    {autoBackups.map((bak) => (
+                      <div
+                        key={bak.id}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-800 truncate">
+                            {bak.label}
+                          </div>
+                          <div className="text-[10px] text-slate-500 font-mono-tabular">
+                            {bak.layerCount} 圖層 · {formatBytes(bak.byteSize)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onRestoreBackup(bak)}
+                          className="px-2 py-1 text-xs font-semibold text-brand-hover hover:bg-brand-soft rounded transition-colors shrink-0 cursor-pointer"
+                        >
+                          還原
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </section>
           </div>
